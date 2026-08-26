@@ -1038,7 +1038,9 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	options.Route = &option.RouteOptions{
 		Rules:               routeRules,
 		Final:               finalOutbound,
-		AutoDetectInterface: (!C.IsAndroid && !C.IsIos) && (hopt.EnableTun || hopt.EnableTunService),
+		// iOS: must auto-detect+bind the physical interface, otherwise the
+		// extension's own outbound sockets loop back into the TUN.
+		AutoDetectInterface: !C.IsAndroid && (hopt.EnableTun || hopt.EnableTunService),
 		DefaultDomainResolver: &option.DomainResolveOptions{
 			Server:   DNSMultiDirectTag,
 			Strategy: hopt.DirectDnsDomainStrategy,
