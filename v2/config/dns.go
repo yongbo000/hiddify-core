@@ -47,11 +47,18 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// 	remoteAddr = strings.Replace(remoteAddr, "udp://", "tcp://", 1)
 	// }
 
-	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, DNSDirectTag, OutboundMainDetour)
+	// WireGuard split tunnel: remote DNS must resolve via direct, the tunnel
+	// cannot carry arbitrary traffic with a restricted AllowedIPs set.
+	remoteDetour := OutboundMainDetour
+	if len(restrictedWireGuardCIDRs(options.Endpoints)) > 0 {
+		remoteDetour = OutboundDirectTag
+	}
+
+	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, DNSDirectTag, remoteDetour)
 	if err != nil {
 		return err
 	}
-	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, DNSDirectTag, OutboundMainDetour)
+	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, DNSDirectTag, remoteDetour)
 	if err != nil {
 		return err
 	}

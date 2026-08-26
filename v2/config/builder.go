@@ -562,10 +562,47 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) {
 	}
 }
 
+// restrictedWireGuardCIDRs returns the union of peer AllowedIPs across all
+// wireguard endpoints, or nil when any peer allows the full range (a /0
+// prefix). A restricted set indicates split-tunnel intent: only these CIDRs
+// should enter the tunnel.
+func restrictedWireGuardCIDRs(endpoints []option.Endpoint) []string {
+	var cidrs []string
+	for _, ep := range endpoints {
+		if ep.Type != C.TypeWireGuard {
+			continue
+		}
+		var wgOptions *option.WireGuardEndpointOptions
+		switch opts := ep.Options.(type) {
+		case *option.WireGuardEndpointOptions:
+			wgOptions = opts
+		case option.WireGuardEndpointOptions:
+			wgOptions = &opts
+		default:
+			continue
+		}
+		for _, peer := range wgOptions.Peers {
+			for _, allowedIP := range peer.AllowedIPs {
+				if allowedIP.Bits() == 0 {
+					// full-range prefix present, not a split tunnel
+					return nil
+				}
+				cidrs = append(cidrs, allowedIP.String())
+			}
+		}
+	}
+	return cidrs
+}
+
 func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	dnsRules := []option.DefaultDNSRule{}
 	routeRules := []option.Rule{}
 	rulesets := []option.RuleSet{}
+
+	// WireGuard split tunnel: when every wireguard endpoint has a restricted
+	// AllowedIPs set (no full-range /0 prefix), only those CIDRs enter the
+	// tunnel and all other traffic goes direct.
+	splitTunnelCIDRs := restrictedWireGuardCIDRs(options.Endpoints)
 
 	// if opt.EnableTun && runtime.GOOS == "android" {
 	// 	// routeRules = append(
@@ -664,6 +701,23 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	// 		Outbound:  OutboundMainProxyTag,
 	// 	},
 	// },	}
+
+	if len(splitTunnelCIDRs) > 0 {
+		routeRules = append(routeRules, option.Rule{
+			Type: C.RuleTypeDefault,
+			DefaultOptions: option.DefaultRule{
+				RawDefaultRule: option.RawDefaultRule{
+					IPCIDR: splitTunnelCIDRs,
+				},
+				RuleAction: option.RuleAction{
+					Action: C.RuleActionTypeRoute,
+					RouteOptions: option.RouteActionOptions{
+						Outbound: OutboundMainDetour,
+					},
+				},
+			},
+		})
+	}
 
 	if hopt.BypassLAN {
 		routeRules = append(
@@ -977,9 +1031,13 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			},
 		})
 	}
+	finalOutbound := OutboundMainDetour
+	if len(splitTunnelCIDRs) > 0 {
+		finalOutbound = OutboundDirectTag
+	}
 	options.Route = &option.RouteOptions{
 		Rules:               routeRules,
-		Final:               OutboundMainDetour,
+		Final:               finalOutbound,
 		AutoDetectInterface: (!C.IsAndroid && !C.IsIos) && (hopt.EnableTun || hopt.EnableTunService),
 		DefaultDomainResolver: &option.DomainResolveOptions{
 			Server:   DNSMultiDirectTag,
