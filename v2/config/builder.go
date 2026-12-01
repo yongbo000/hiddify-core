@@ -12,10 +12,10 @@ import (
 	sync "sync"
 	"time"
 
-	mDNS "github.com/miekg/dns"
 	C "github.com/sagernet/sing-box/constant"
 	sdns "github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
@@ -25,13 +25,12 @@ const (
 	DNSLocalTag          = "dns-local"
 	DNSStaticTag         = "dns-static"
 	DNSDirectTag         = "dns-direct"
+	DNSDirectFallbackTag = "dns-direct-fallback"
 	// DNSBlockTag        = "dns-block"
-	DNSFakeTag         = "dns-fake"
-	DNSTricksDirectTag = "dns-trick-direct"
-	// DNSMultiDirectTag  = "dns-multi-direct"
-	// DNSMultiRemoteTag  = "dns-multi-remote"
-	DNSMultiDirectTag = "dns-direct"
-	DNSMultiRemoteTag = "dns-remote"
+
+	// Legacy aliases kept for callers/tests that still use the old names.
+	DNSMultiDirectTag = DNSDirectTag
+	DNSMultiRemoteTag = DNSRemoteTag
 
 	OutboundDirectTag = "direct §hide§"
 	OutboundBypassTag = "bypass §hide§"
@@ -293,17 +292,37 @@ func isIPv6Supported() bool {
 	_, err := net.ResolveIPAddr("ip6", "::1")
 	return err == nil
 }
+
+// tunInboundAddresses returns the TUN interface addresses. IPv6 is only
+// installed when the user explicitly asked for an IPv6-capable mode and the
+// platform supports it: advertising an IPv6 address also installs an IPv6
+// default route, which blackholes DNS on v4-only networks.
+func tunInboundAddresses(hopt *HiddifyOptions) []netip.Prefix {
+	addresses := []netip.Prefix{netip.MustParsePrefix("172.19.0.1/28")}
+	if isIPv6Enabled(hopt) {
+		addresses = append(addresses, netip.MustParsePrefix("fdfe:dcba:9876::1/126"))
+	}
+	return addresses
+}
+
+// isIPv6Enabled reports whether the TUN interface should carry IPv6.
+func isIPv6Enabled(hopt *HiddifyOptions) bool {
+	if hopt.IPv6Mode == option.DomainStrategy(C.DomainStrategyIPv4Only) {
+		return false
+	}
+	return isIPv6Supported()
+}
+
 func setInbound(options *option.Options, hopt *HiddifyOptions) {
 	// This build ships only the TUN inbound. redirect/tproxy/mixed/dns inbounds
 	// were removed from the registry, so generating them would fail at startup.
-	ipv6Enable := isIPv6Supported()
 	if hopt.EnableTun {
-
 		opts := option.TunInboundOptions{
 			Stack:       hopt.TUNStack,
 			MTU:         hopt.MTU,
 			AutoRoute:   true,
 			StrictRoute: hopt.StrictRoute,
+			Address:     tunInboundAddresses(hopt),
 		}
 		tunInbound := option.Inbound{
 			Type: C.TypeTun,
@@ -311,11 +330,6 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) {
 
 			Options: &opts,
 		}
-		opts.Address = []netip.Prefix{netip.MustParsePrefix("172.19.0.1/28")}
-		if ipv6Enable {
-			opts.Address = append(opts.Address, netip.MustParsePrefix("fdfe:dcba:9876::1/126"))
-		}
-
 		options.Inbounds = append(options.Inbounds, tunInbound)
 	}
 }
@@ -352,61 +366,169 @@ func restrictedWireGuardCIDRs(endpoints []option.Endpoint) []string {
 	return cidrs
 }
 
+// proxyOutboundTypes are outbound types that actually carry proxied traffic.
+// Everything else (select/urltest/direct/block/dns) is plumbing, not a proxy.
+var proxyOutboundTypes = map[string]bool{
+	C.TypeVLESS:        true,
+	C.TypeVMess:        true,
+	C.TypeTrojan:       true,
+	C.TypeShadowsocks:  true,
+	C.TypeShadowTLS:    true,
+	C.TypeHysteria:     true,
+	C.TypeHysteria2:    true,
+	C.TypeTUIC:         true,
+	C.TypeAnyTLS:       true,
+	C.TypeSOCKS:        true,
+	C.TypeHTTP:         true,
+	C.TypeSSH:          true,
+	C.TypeTor:          true,
+	C.TypeNaive:        true,
+	C.TypeMieru:        true,
+	C.TypeShadowsocksR: true,
+	C.TypeWireGuard:    true,
+	C.TypeWARP:         true,
+	C.TypePsiphon:      true,
+}
+
+// isPureSplitTunnelWireGuard reports whether the profile is a WireGuard-only
+// split tunnel: at least one restricted AllowedIPs set and no real proxy
+// outbound. In that mode there is no path to an overseas resolver, so the DNS
+// plan must stay entirely on the domestic direct pool and the route Final must
+// be `direct`.
+//
+// A profile that mixes a split-tunnel WireGuard endpoint with a VLESS Reality
+// outbound is NOT pure: the proxy still carries the default route, so Final
+// must stay on the proxy and only the WG CIDRs are pinned to the endpoint.
+func isPureSplitTunnelWireGuard(options *option.Options) bool {
+	if options == nil {
+		return false
+	}
+	if len(restrictedWireGuardCIDRs(options.Endpoints)) == 0 {
+		return false
+	}
+	for _, outbound := range options.Outbounds {
+		if proxyOutboundTypes[outbound.Type] {
+			return false
+		}
+	}
+	return true
+}
+
+// splitTunnelRouteOutbound returns the outbound that should receive the
+// split-tunnel CIDRs.
+//
+// A pure split-tunnel profile routes them through the main selector (whose only
+// member is the WG endpoint). A mixed profile pins them to the exact WireGuard
+// endpoint so the co-existing VLESS Reality outbound keeps its selected target.
+func splitTunnelRouteOutbound(options *option.Options, pure bool) string {
+	if pure {
+		return OutboundMainDetour
+	}
+	if tag := splitTunnelEndpointTag(options); tag != "" {
+		return tag
+	}
+	return OutboundMainDetour
+}
+
+// splitTunnelEndpointTag returns the tag of the WireGuard endpoint that owns
+// the restricted AllowedIPs, or "" when there is none.
+func splitTunnelEndpointTag(options *option.Options) string {
+	for _, endpoint := range options.Endpoints {
+		if endpoint.Type != C.TypeWireGuard || endpoint.Tag == "" {
+			continue
+		}
+		wgOptions, isWireGuard := endpoint.Options.(*option.WireGuardEndpointOptions)
+		if !isWireGuard || wgOptions == nil {
+			continue
+		}
+		restricted := false
+		for _, peer := range wgOptions.Peers {
+			for _, allowedIP := range peer.AllowedIPs {
+				if allowedIP.Bits() == 0 {
+					restricted = false
+					goto nextEndpoint
+				}
+				restricted = true
+			}
+		}
+		if restricted {
+			return endpoint.Tag
+		}
+	nextEndpoint:
+	}
+	return ""
+}
+
+// blockAdsRuleSetURLs maps a local tag to its binary rule-set URL.
+var blockAdsRuleSetURLs = []struct {
+	tag string
+	url string
+}{
+	{"geosite-ads", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-category-ads-all.srs"},
+	{"geosite-malware", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-malware.srs"},
+	{"geosite-phishing", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-phishing.srs"},
+	{"geosite-cryptominers", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-cryptominers.srs"},
+	{"geoip-malware", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-malware.srs"},
+	{"geoip-phishing", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-phishing.srs"},
+}
+
+func blockAdsRuleSets() []option.RuleSet {
+	rulesets := make([]option.RuleSet, 0, len(blockAdsRuleSetURLs))
+	for _, entry := range blockAdsRuleSetURLs {
+		rulesets = append(rulesets, option.RuleSet{
+			Type:   C.RuleSetTypeRemote,
+			Tag:    entry.tag,
+			Format: C.RuleSetFormatBinary,
+			RemoteOptions: option.RemoteRuleSet{
+				URL:            entry.url,
+				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
+				DownloadDetour: OutboundSelectTag,
+			},
+		})
+	}
+	return rulesets
+}
+
+// blockAdsRuleSetTags is every block rule-set, used for the reject route rule.
+func blockAdsRuleSetTags() []string {
+	tags := make([]string, 0, len(blockAdsRuleSetURLs))
+	for _, entry := range blockAdsRuleSetURLs {
+		tags = append(tags, entry.tag)
+	}
+	return tags
+}
+
+// blockAdsDomainRuleSetTags is the domain-only subset, used for the DNS reject.
+func blockAdsDomainRuleSetTags() []string {
+	return []string{"geosite-ads", "geosite-malware", "geosite-phishing", "geosite-cryptominers"}
+}
+
 func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
-	dnsRules := []option.DefaultDNSRule{}
-	routeRules := []option.Rule{}
-	rulesets := []option.RuleSet{}
-
-	// WireGuard split tunnel: when every wireguard endpoint has a restricted
-	// AllowedIPs set (no full-range /0 prefix), only those CIDRs enter the
-	// tunnel and all other traffic goes direct.
-	splitTunnelCIDRs := restrictedWireGuardCIDRs(options.Endpoints)
-
-	// if opt.EnableTun && runtime.GOOS == "android" {
-	// 	// routeRules = append(
-	// 	// 	routeRules,
-	// 	// 	option.Rule{
-	// 	// 		Type: C.RuleTypeDefault,
-
-	// 	// 		DefaultOptions: option.DefaultRule{
-	// 	// 			Inbound:     []string{InboundTUNTag},
-	// 	// 			PackageName: []string{"app.hiddify.com"},
-	// 	// 			Outbound:    OutboundBypassTag,
-	// 	// 		},
-	// 	// 	},
-	// 	// )
-	// }
-	// if opt.EnableTun && runtime.GOOS == "windows" {
-	// 	// routeRules = append(
-	// 	// 	routeRules,
-	// 	// 	option.Rule{
-	// 	// 		Type: C.RuleTypeDefault,
-	// 	// 		DefaultOptions: option.DefaultRule{
-	// 	// 			ProcessName: []string{"Hiddify", "Hiddify.exe", "HiddifyCli", "HiddifyCli.exe"},
-	// 	// 			Outbound:    OutboundBypassTag,
-	// 	// 		},
-	// 	// 	},
-	// 	// )
-	// }
-
-	// dnsRules = append(dnsRules, option.DefaultDNSRule{
-	// 	RawDefaultDNSRule: option.RawDefaultDNSRule{},
-	// 	DNSRuleAction: option.DNSRuleAction{
-	// 		Action: C.RuleActionTypeRoute,
-	// 		RouteOptions: option.DNSRouteActionOptions{
-	// 			Server:         DNSStaticTag,
-	// 			BypassIfFailed: false,
-	// 		},
-	// 	},
-	// },
-	// )
-	forceDirectRules, err := addForceDirect(options, hopt)
-	if err != nil {
-		return err
+	if options.DNS == nil {
+		return E.New("dns options must be built before routing options")
 	}
 
-	dnsRules = append(dnsRules, forceDirectRules...)
+	var (
+		dnsRules   []option.DefaultDNSRule
+		routeRules []option.Rule
+		rulesets   []option.RuleSet
+	)
 
+	splitTunnelCIDRs := restrictedWireGuardCIDRs(options.Endpoints)
+	pureSplitTunnel := isPureSplitTunnelWireGuard(options)
+	// Region "cn" enables the domestic direct ruleset split; any other region
+	// is a full-tunnel proxy profile.
+	chinaSplit := !pureSplitTunnel && hopt.Region != "other"
+
+	strategy := effectiveStrategy(hopt)
+	directStrategy := dnsRuleStrategy(hopt, hopt.DirectDnsDomainStrategy)
+	remoteStrategy := dnsRuleStrategy(hopt, hopt.RemoteDnsDomainStrategy)
+
+	// 1. Highest priority: the proxy server hostnames themselves. They must be
+	// resolved by the direct DoH pool, never through the tunnel they open.
+	dnsRules = append(dnsRules, proxyServerDomainDNSRules(options, hopt)...)
+
+	// Route: sniffing first, then hijack plaintext DNS into the DNS module.
 	routeRules = append(routeRules, option.Rule{
 		Type: C.RuleTypeDefault,
 		DefaultOptions: option.DefaultRule{
@@ -427,39 +549,10 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		},
 	})
 
-	routeRules = append(routeRules, option.Rule{
-		Type: C.RuleTypeDefault,
-
-		DefaultOptions: option.DefaultRule{
-			RawDefaultRule: option.RawDefaultRule{
-				IPCIDR: []string{
-					"10.10.34.0/24",
-					"2001:4188:2:600:10:10:34:0/120",
-				},
-			},
-			RuleAction: option.RuleAction{
-				Action: C.RuleActionTypeRoute,
-				RouteOptions: option.RouteActionOptions{
-					Outbound: OutboundMainDetour,
-				},
-			},
-		},
-	})
-	// {
-	// 	Type: C.RuleTypeDefault,
-	// 	DefaultOptions: option.DefaultRule{
-	// 		ClashMode: "Direct",
-	// 		Outbound:  OutboundDirectTag,
-	// 	},
-	// },
-	// {
-	// 	Type: C.RuleTypeDefault,
-	// 	DefaultOptions: option.DefaultRule{
-	// 		ClashMode: "Global",
-	// 		Outbound:  OutboundMainProxyTag,
-	// 	},
-	// },	}
-
+	// Route: split-tunnel WireGuard CIDRs enter their own endpoint. In a mixed
+	// profile this must stay ahead of BypassLAN so private ranges are not
+	// swallowed by the LAN direct rule, and Final stays on the proxy so a
+	// co-existing VLESS Reality outbound keeps working.
 	if len(splitTunnelCIDRs) > 0 {
 		routeRules = append(routeRules, option.Rule{
 			Type: C.RuleTypeDefault,
@@ -470,7 +563,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 				RuleAction: option.RuleAction{
 					Action: C.RuleActionTypeRoute,
 					RouteOptions: option.RouteActionOptions{
-						Outbound: OutboundMainDetour,
+						Outbound: splitTunnelRouteOutbound(options, pureSplitTunnel),
 					},
 				},
 			},
@@ -478,101 +571,11 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	}
 
 	if hopt.BypassLAN {
-		routeRules = append(
-			routeRules,
-			option.Rule{
-				Type: C.RuleTypeDefault,
-				DefaultOptions: option.DefaultRule{
-					RawDefaultRule: option.RawDefaultRule{
-						IPIsPrivate: true,
-					},
-					RuleAction: option.RuleAction{
-						Action: C.RuleActionTypeRoute,
-						RouteOptions: option.RouteActionOptions{
-							Outbound: OutboundDirectTag,
-						},
-					},
-				},
-			},
-		)
-	}
-
-	// for _, rule := range opt.Rules {
-	// 	routeRule := rule.MakeRule()
-	// 	switch rule.Outbound {
-	// 	case "bypass":
-	// 		routeRule.Outbound = OutboundBypassTag
-	// 	case "block":
-	// 		routeRule.Outbound = OutboundBlockTag
-	// 	case "proxy":
-	// 		routeRule.Outbound = OutboundMainProxyTag
-	// 	}
-
-	// 	if routeRule.IsValid() {
-	// 		routeRules = append(
-	// 			routeRules,
-	// 			option.Rule{
-	// 				Type:           C.RuleTypeDefault,
-	// 				DefaultOptions: routeRule,
-	// 			},
-	// 		)
-	// 	}
-
-	// 	dnsRule := rule.MakeDNSRule()
-	// 	switch rule.Outbound {
-	// 	case "bypass":
-	// 		dnsRule.Server = DNSDirectTag
-	// 	case "block":
-	// 		dnsRule.Server = DNSBlockTag
-	// 		dnsRule.DisableCache = true
-	// 	case "proxy":
-	// 		if opt.EnableFakeDNS {
-	// 			fakeDnsRule := dnsRule
-	// 			fakeDnsRule.Server = DNSFakeTag
-	// 			fakeDnsRule.Inbound = []string{InboundTUNTag, InboundMixedTag}
-	// 			dnsRules = append(dnsRules, fakeDnsRule)
-	// 		}
-	// 		dnsRule.Server = DNSRemoteTag
-	// 	}
-	// 	dnsRules = append(dnsRules, dnsRule)
-	// }
-	forceDirectRoute := make([]string, 0)
-	if options.NTP != nil && options.NTP.Enabled {
-		forceDirectRoute = append(forceDirectRoute, options.NTP.Server)
-	}
-
-	// parsedURL, err := url.Parse(opt.ConnectionTestUrl)
-	// if err == nil {
-	// 	dnsRules = append(dnsRules, option.DefaultDNSRule{
-	// 		Domain:       []string{parsedURL.Host},
-	// 		Server:       DNSRemoteTag,
-	// 		RewriteTTL:   &dnsCPttl,
-	// 		DisableCache: false,
-	// 	})
-	// }
-
-	if len(forceDirectRoute) > 0 {
-
-		dnsRules = append(dnsRules, option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
-				Domain: forceDirectRoute,
-			},
-			DNSRuleAction: option.DNSRuleAction{
-				Action: C.RuleActionTypeRoute,
-				RouteOptions: option.DNSRouteActionOptions{
-					Server:         DNSMultiDirectTag,
-					Strategy:       hopt.DirectDnsDomainStrategy,
-					RewriteTTL:     &DEFAULT_DNS_TTL,
-					DisableCache:   false,
-					BypassIfFailed: false,
-				},
-			},
-		})
 		routeRules = append(routeRules, option.Rule{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: option.DefaultRule{
 				RawDefaultRule: option.RawDefaultRule{
-					Domain: forceDirectRoute,
+					IPIsPrivate: true,
 				},
 				RuleAction: option.RuleAction{
 					Action: C.RuleActionTypeRoute,
@@ -583,124 +586,47 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			},
 		})
 	}
-	rejectRCode := (option.DNSRCode(sdns.RcodeRefused))
-	rejectDnsAction := option.DNSRuleAction{
-		Action: C.RuleActionTypePredefined,
-		PredefinedOptions: option.DNSRouteActionPredefined{
-			Rcode: &rejectRCode,
-		},
-	}
-	if hopt.BlockAds {
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geosite-ads",
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-category-ads-all.srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geosite-malware",
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-malware.srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geosite-phishing",
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-phishing.srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geosite-cryptominers",
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-cryptominers.srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geoip-phishing",
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-phishing.srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geoip-malware",
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-malware.srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
 
-		routeRules = append(routeRules, option.Rule{
-			Type: C.RuleTypeDefault,
-			DefaultOptions: option.DefaultRule{
-				RawDefaultRule: option.RawDefaultRule{
-					RuleSet: []string{
-						"geosite-ads",
-						"geosite-malware",
-						"geosite-phishing",
-						"geosite-cryptominers",
-						"geoip-malware",
-						"geoip-phishing",
-					},
-				},
-				RuleAction: option.RuleAction{
-					Action: C.RuleActionTypeReject,
-					RejectOptions: option.RejectActionOptions{
-						Method: C.RuleActionRejectMethodDefault,
-					},
-				},
-			},
-		})
-		dnsRules = append(dnsRules, option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
+	if pureSplitTunnel {
+		// Domestic encrypted DoH for every query, whichever pool answers: the
+		// 8.8.8.8 / 1.1.1.1 resolvers are unreachable without a proxy.
+		dnsRules = append(dnsRules,
+			routeDNSRule(option.RawDefaultDNSRule{}, DNSDirectTag, directStrategy, true),
+		)
+	} else if chinaSplit {
+		// Domestic names (and geosite-cn members) resolve through AliDNS.
+		domesticRaw := option.RawDefaultDNSRule{DomainSuffix: []string{"." + hopt.Region}}
+		dnsRules = append(dnsRules,
+			routeDNSRule(domesticRaw, DNSDirectTag, directStrategy, true),
+			routeDNSRule(domesticRaw, DNSDirectFallbackTag, directStrategy, false),
+			routeDNSRule(option.RawDefaultDNSRule{RuleSet: []string{"geosite-" + hopt.Region}}, DNSDirectTag, directStrategy, true),
+			routeDNSRule(option.RawDefaultDNSRule{RuleSet: []string{"geosite-" + hopt.Region}}, DNSDirectFallbackTag, directStrategy, false),
+		)
 
-				RuleSet: []string{
-					"geosite-ads",
-					"geosite-malware",
-					"geosite-phishing",
-					"geosite-cryptominers",
+		rulesets = append(rulesets,
+			option.RuleSet{
+				Type:   C.RuleSetTypeRemote,
+				Tag:    "geoip-" + hopt.Region,
+				Format: C.RuleSetFormatBinary,
+				RemoteOptions: option.RemoteRuleSet{
+					URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geoip-" + hopt.Region + ".srs",
+					UpdateInterval: badoption.Duration(5 * time.Hour * 24),
+					DownloadDetour: OutboundSelectTag,
 				},
 			},
-			DNSRuleAction: rejectDnsAction,
-		})
-	}
-	if hopt.Region != "other" {
-		dnsRules = append(dnsRules, option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
-				DomainSuffix: []string{"." + hopt.Region},
-			},
-			DNSRuleAction: option.DNSRuleAction{
-				Action: C.RuleActionTypeRoute,
-				RouteOptions: option.DNSRouteActionOptions{
-					Server:         DNSMultiDirectTag,
-					Strategy:       hopt.DirectDnsDomainStrategy,
-					RewriteTTL:     &DEFAULT_DNS_TTL,
-					BypassIfFailed: false,
+			option.RuleSet{
+				Type:   C.RuleSetTypeRemote,
+				Tag:    "geosite-" + hopt.Region,
+				Format: C.RuleSetFormatBinary,
+				RemoteOptions: option.RemoteRuleSet{
+					URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geosite-" + hopt.Region + ".srs",
+					UpdateInterval: badoption.Duration(5 * time.Hour * 24),
+					DownloadDetour: OutboundSelectTag,
 				},
 			},
-		})
+		)
+
+		// Domestic traffic is direct; everything else keeps the proxy Final.
 		routeRules = append(routeRules, option.Rule{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: option.DefaultRule{
@@ -715,53 +641,13 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 				},
 			},
 		})
-
-		dnsRules = append(dnsRules, option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
-
-				RuleSet: []string{
-					"geosite-" + hopt.Region,
-				},
-			},
-			DNSRuleAction: option.DNSRuleAction{
-				Action: C.RuleActionTypeRoute,
-				RouteOptions: option.DNSRouteActionOptions{
-					Server:         DNSMultiDirectTag,
-					Strategy:       hopt.DirectDnsDomainStrategy,
-					RewriteTTL:     &DEFAULT_DNS_TTL,
-					BypassIfFailed: false,
-				},
-			},
-		})
-
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geoip-" + hopt.Region,
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geoip-" + hopt.Region + ".srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-		rulesets = append(rulesets, option.RuleSet{
-			Type:   C.RuleSetTypeRemote,
-			Tag:    "geosite-" + hopt.Region,
-			Format: C.RuleSetFormatBinary,
-			RemoteOptions: option.RemoteRuleSet{
-				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geosite-" + hopt.Region + ".srs",
-				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
-			},
-		})
-
 		routeRules = append(routeRules, option.Rule{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: option.DefaultRule{
 				RawDefaultRule: option.RawDefaultRule{
 					RuleSet: []string{
-						"geoip-" + hopt.Region,
 						"geosite-" + hopt.Region,
+						"geoip-" + hopt.Region,
 					},
 				},
 				RuleAction: option.RuleAction{
@@ -773,6 +659,46 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			},
 		})
 	}
+
+	if !pureSplitTunnel {
+		// Every remaining (overseas / unknown) domain is resolved by the
+		// encrypted DoH pool travelling inside the proxy tunnel, so the local
+		// ISP and the GFW cannot poison the answer.
+		dnsRules = append(dnsRules,
+			routeDNSRule(option.RawDefaultDNSRule{}, DNSRemoteTag, remoteStrategy, true),
+		)
+	}
+
+	if hopt.BlockAds {
+		rulesets = append(rulesets, blockAdsRuleSets()...)
+		routeRules = append(routeRules, option.Rule{
+			Type: C.RuleTypeDefault,
+			DefaultOptions: option.DefaultRule{
+				RawDefaultRule: option.RawDefaultRule{
+					RuleSet: blockAdsRuleSetTags(),
+				},
+				RuleAction: option.RuleAction{
+					Action: C.RuleActionTypeReject,
+					RejectOptions: option.RejectActionOptions{
+						Method: C.RuleActionRejectMethodDefault,
+					},
+				},
+			},
+		})
+		rejectRCode := option.DNSRCode(sdns.RcodeRefused)
+		dnsRules = append(dnsRules, option.DefaultDNSRule{
+			RawDefaultDNSRule: option.RawDefaultDNSRule{
+				RuleSet: blockAdsDomainRuleSetTags(),
+			},
+			DNSRuleAction: option.DNSRuleAction{
+				Action: C.RuleActionTypePredefined,
+				PredefinedOptions: option.DNSRouteActionPredefined{
+					Rcode: &rejectRCode,
+				},
+			},
+		})
+	}
+
 	if hopt.RouteOptions.BlockQuic {
 		routeRules = append(routeRules, option.Rule{
 			Type: C.RuleTypeDefault,
@@ -789,10 +715,26 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			},
 		})
 	}
+
 	finalOutbound := OutboundMainDetour
-	if len(splitTunnelCIDRs) > 0 {
+	if pureSplitTunnel {
+		// Only the listed CIDRs belong to the tunnel; anything else (including
+		// the encrypted DoH used to resolve them) must go out directly.
 		finalOutbound = OutboundDirectTag
+		routeRules = append(routeRules, option.Rule{
+			Type: C.RuleTypeDefault,
+			DefaultOptions: option.DefaultRule{
+				RawDefaultRule: option.RawDefaultRule{},
+				RuleAction: option.RuleAction{
+					Action: C.RuleActionTypeRoute,
+					RouteOptions: option.RouteActionOptions{
+						Outbound: OutboundDirectTag,
+					},
+				},
+			},
+		})
 	}
+
 	options.Route = &option.RouteOptions{
 		Rules: routeRules,
 		Final: finalOutbound,
@@ -800,112 +742,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		// extension's own outbound sockets loop back into the TUN.
 		AutoDetectInterface: !C.IsAndroid && (hopt.EnableTun || hopt.EnableTunService),
 		DefaultDomainResolver: &option.DomainResolveOptions{
-			Server:   DNSMultiDirectTag,
-			Strategy: hopt.DirectDnsDomainStrategy,
+			// Proxy server domains, rule-set downloads and every other internal
+			// lookup go through the direct DoH pool.
+			Server:   DNSDirectTag,
+			Strategy: strategy,
 		},
-		// OverrideAndroidVPN: hopt.EnableTun && C.IsAndroid,
 		RuleSet:     rulesets,
 		FindProcess: false,
-		// GeoIP: &option.GeoIPOptions{
-		// 	Path: opt.GeoIPPath,
-		// },
-		// Geosite: &option.GeositeOptions{
-		// 	Path: opt.GeoSitePath,
-		// },
 	}
-	// if opt.EnableDNSRouting {
-	if hopt.EnableFakeDNS {
-		// inbounds := []string{InboundTUNTag}
-		// for _, inp := range options.Inbounds {
-		// 	if strings.Contains(inp.Tag, InboundDirectTag) || strings.Contains(inp.Tag, InboundRedirect) || strings.Contains(inp.Tag, InboundTProxy) {
-		// 		inbounds = append(inbounds, inp.Tag)
-		// 	}
-		// }
-		dnsRules = append(
-			dnsRules,
-			option.DefaultDNSRule{
-				RawDefaultDNSRule: option.RawDefaultDNSRule{
-					// Inbound: inbounds,
-					QueryType: badoption.Listable[option.DNSQueryType]{
-						option.DNSQueryType(mDNS.StringToType["A"]),
-						option.DNSQueryType(mDNS.StringToType["AAAA"]),
-					},
-				},
-				DNSRuleAction: option.DNSRuleAction{
-					Action: C.RuleActionTypeRoute,
-					RouteOptions: option.DNSRouteActionOptions{
-						Server:         DNSFakeTag,
-						Strategy:       hopt.RemoteDnsDomainStrategy,
-						RewriteTTL:     &DEFAULT_DNS_TTL,
-						DisableCache:   true,
-						BypassIfFailed: false,
-					},
-				},
-			})
-
-	}
-
-	dnsRules = append(dnsRules, option.DefaultDNSRule{
-		RawDefaultDNSRule: option.RawDefaultDNSRule{},
-		DNSRuleAction: option.DNSRuleAction{
-			Action: C.RuleActionTypeRoute,
-			RouteOptions: option.DNSRouteActionOptions{
-				Server:         DNSMultiRemoteTag,
-				Strategy:       hopt.RemoteDnsDomainStrategy,
-				RewriteTTL:     &DEFAULT_DNS_TTL,
-				BypassIfFailed: false,
-			},
-		},
-	},
-	)
-	// dnsRules = append(dnsRules, option.DefaultDNSRule{
-	// 	RawDefaultDNSRule: option.RawDefaultDNSRule{},
-	// 	DNSRuleAction: option.DNSRuleAction{
-	// 		Action: C.RuleActionTypeRoute,
-	// 		RouteOptions: option.DNSRouteActionOptions{
-	// 			Server:         DNSRemoteTagFallback,
-	// 			Strategy:       hopt.RemoteDnsDomainStrategy,
-	// 			RewriteTTL:     &DEFAULT_DNS_TTL,
-	// 			BypassIfFailed: false,
-	// 		},
-	// 	},
-	// },
-	// )
-
-	// dnsRules = append(dnsRules, option.DefaultDNSRule{
-
-	// 	RawDefaultDNSRule: option.RawDefaultDNSRule{},
-	// 	DNSRuleAction: option.DNSRuleAction{
-	// 		Action: C.RuleActionTypeRoute,
-	// 		RouteOptions: option.DNSRouteActionOptions{
-	// 			Server:         DNSTricksDirectTag,
-	// 			BypassIfFailed: false,
-	// 		},
-	// 	},
-	// },
-	// )
-	// dnsRules = append(dnsRules, option.DefaultDNSRule{
-	// 	RawDefaultDNSRule: option.RawDefaultDNSRule{},
-	// 	DNSRuleAction: option.DNSRuleAction{
-	// 		Action: C.RuleActionTypeRoute,
-	// 		RouteOptions: option.DNSRouteActionOptions{
-	// 			Server:         DNSDirectTag,
-	// 			BypassIfFailed: false,
-	// 		},
-	// 	},
-	// },
-	// )
-	// dnsRules = append(dnsRules, option.DefaultDNSRule{
-	// 	RawDefaultDNSRule: option.RawDefaultDNSRule{},
-	// 	DNSRuleAction: option.DNSRuleAction{
-	// 		Action: C.RuleActionTypeRoute,
-	// 		RouteOptions: option.DNSRouteActionOptions{
-	// 			Server: DNSLocalTag,
-	// 			// BypassIfFailed: false,
-	// 		},
-	// 	},
-	// },
-	// )
 
 	for _, dnsRule := range dnsRules {
 		if dnsRule.IsValid() {
@@ -918,7 +762,6 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			)
 		}
 	}
-	// }
 	return nil
 }
 

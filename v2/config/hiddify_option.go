@@ -40,8 +40,6 @@ type DNSOptions struct {
 	DirectDnsAddress        string                `json:"direct-dns-address,omitempty" overridable:"true"`
 	DirectDnsDomainStrategy option.DomainStrategy `json:"direct-dns-domain-strategy,omitempty" overridable:"true"`
 	IndependentDNSCache     bool                  `json:"independent-dns-cache,omitempty"`
-	EnableFakeDNS           bool                  `json:"enable-fake-dns,omitempty"`
-	// EnableDNSRouting        bool                  `json:"enable-dns-routing,omitempty"`
 }
 
 type InboundOptions struct {
@@ -92,13 +90,13 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 	return &HiddifyOptions{
 		EnableNTP: true,
 		DNSOptions: DNSOptions{
-			RemoteDnsAddress:        "1.1.1.1",
+			// Encrypted, IP-literal DoH endpoints: no bootstrap lookup, and the
+			// ISP cannot read or tamper with the answers on the wire.
+			RemoteDnsAddress:        DefaultRemoteDnsAddress,
 			RemoteDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
-			DirectDnsAddress:        "1.1.1.1",
+			DirectDnsAddress:        DefaultDirectDnsAddress,
 			DirectDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
-			IndependentDNSCache:     false,
-			EnableFakeDNS:           false,
-			// EnableDNSRouting:        false,
+			IndependentDNSCache:     true,
 		},
 		InboundOptions: InboundOptions{
 			EnableTun:      false,
@@ -107,7 +105,7 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 			TProxyPort:     12335,
 			RedirectPort:   12336,
 			DirectPort:     12337,
-			MTU:            9000,
+			MTU:            1400,
 			StrictRoute:    true,
 			TUNStack:       "mixed",
 		},
@@ -117,15 +115,17 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 			// URLTestIdleTimeout: DurationInSeconds(6000),
 		},
 		RouteOptions: RouteOptions{
-			ResolveDestination:     false,
-			IPv6Mode:               option.DomainStrategy(C.DomainStrategyAsIS),
-			BypassLAN:              false,
+			ResolveDestination: false,
+			// ipv4_only by default: AAAA answers on a v4-only network are a
+			// blackhole, and installing an IPv6 TUN route breaks DNS on iOS.
+			IPv6Mode:               option.DomainStrategy(C.DomainStrategyIPv4Only),
+			BypassLAN:              true,
 			AllowConnectionFromLAN: false,
 		},
 		LogLevel: "warn",
 		// LogFile:        "/dev/null",
 		LogFile:        "data/box.log",
-		Region:         "other",
+		Region:         "cn",
 		EnableClashApi: true,
 
 		ClashApiPort:   16756,

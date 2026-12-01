@@ -142,7 +142,8 @@ func TestBuildConfigTunOnlyInbound(t *testing.T) {
 }
 
 // TestBuildConfigWireGuardEndpointSplitTunnel makes sure WireGuard endpoints are
-// still emitted and that DNS honours the restricted-AllowedIPs split-tunnel rule.
+// still emitted and that a split-tunnel profile keeps DNS on the encrypted
+// domestic direct pool instead of leaking to 8.8.8.8/1.1.1.1.
 func TestBuildConfigWireGuardEndpointSplitTunnel(t *testing.T) {
 	hopt := DefaultHiddifyOptions()
 	hopt.EnableTun = false
@@ -168,28 +169,16 @@ func TestBuildConfigWireGuardEndpointSplitTunnel(t *testing.T) {
 		t.Fatalf("expected tag 'wg', got %q", wg.Tag)
 	}
 
-	// With a restricted AllowedIPs set, remote DNS must go direct.
-	if built.DNS == nil {
-		t.Fatal("missing DNS options")
-	}
-	var remoteDNS *option.DNSServerOptions
-	for i := range built.DNS.Servers {
-		if built.DNS.Servers[i].Tag == DNSRemoteTag {
-			remoteDNS = &built.DNS.Servers[i]
-		}
-	}
+	// Mixed profile: the remote pool must still tunnel through the proxy, while
+	// the final remote DNS rule keeps the overseas fallback pool.
+	remoteDNS := dnsServerByTag(built, DNSRemoteTag)
 	if remoteDNS == nil {
 		t.Fatal("missing remote DNS server")
 	}
-	var detour string
-	if remoteOpts, ok := remoteDNS.Options.(*option.RemoteDNSServerOptions); ok {
-		detour = remoteOpts.DialerOptions.Detour
-	} else if tlsOpts, ok := remoteDNS.Options.(*option.RemoteTLSDNSServerOptions); ok {
-		detour = tlsOpts.DialerOptions.Detour
-	} else {
-		t.Fatalf("unexpected remote DNS options type %T", remoteDNS.Options)
+	if detour := dnsServerDetour(t, remoteDNS); detour != OutboundMainDetour {
+		t.Errorf("expected remote DNS detour %q, got %q", OutboundMainDetour, detour)
 	}
-	if detour != OutboundDirectTag {
-		t.Errorf("expected remote DNS detour %q, got %q", OutboundDirectTag, detour)
+	if built.DNS.Final != DNSRemoteTagFallback {
+		t.Errorf("expected DNS final %q, got %q", DNSRemoteTagFallback, built.DNS.Final)
 	}
 }
