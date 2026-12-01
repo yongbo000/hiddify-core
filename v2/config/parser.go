@@ -3,7 +3,6 @@ package config
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,15 +10,8 @@ import (
 	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/batch"
 	SJ "github.com/sagernet/sing/common/json"
-	"github.com/xmdhs/clash2singbox/convert"
-	"github.com/xmdhs/clash2singbox/model/clash"
-	"gopkg.in/yaml.v3"
 )
-
-//go:embed config.json.template
-var configByte []byte
 
 func ReadContent(ctx context.Context, opt *ReadOptions) ([]byte, error) {
 	if opt.Content == "" {
@@ -50,6 +42,9 @@ func ParseConfigBytes(ctx context.Context, opt *ReadOptions, debug bool, configO
 	return options.MarshalJSONContext(ctx)
 
 }
+
+// parseConfigContent accepts sing-box JSON and share links (VLESS / WireGuard).
+// Clash YAML support was removed together with the clash2singbox dependency.
 func parseConfigContent(ctx context.Context, content []byte, debug bool, configOpt *HiddifyOptions, fullConfig bool) (*option.Options, error) {
 	if configOpt == nil {
 		configOpt = DefaultHiddifyOptions()
@@ -92,25 +87,8 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 	if err == nil {
 		return patchConfigOptions(ctx, v2ray, "V2rayParser", configOpt)
 	}
-	fmt.Printf("Convert using clash\n")
-	clashObj := clash.Clash{}
-	if err := yaml.Unmarshal(content, &clashObj); err == nil && clashObj.Proxies != nil {
-		if len(clashObj.Proxies) == 0 {
-			return nil, fmt.Errorf("[ClashParser] no outbounds found")
-		}
-		converted, err := convert.Clash2sing(clashObj)
-		if err != nil {
-			return nil, fmt.Errorf("[ClashParser] converting clash to sing-box error: %w", err)
-		}
-		output := configByte
-		output, err = convert.Patch(output, converted, "", "", nil)
-		if err != nil {
-			return nil, fmt.Errorf("[ClashParser] patching clash config error: %w", err)
-		}
-		return patchConfigStr(ctx, output, "ClashParser", configOpt)
-	}
 
-	return nil, fmt.Errorf("unable to determine config format")
+	return nil, fmt.Errorf("unable to determine config format: %w", err)
 }
 
 func patchConfigStr(ctx context.Context, content []byte, name string, configOpt *HiddifyOptions) (*option.Options, error) {
@@ -124,27 +102,6 @@ func patchConfigStr(ctx context.Context, content []byte, name string, configOpt 
 	return patchConfigOptions(ctx, &options, name, configOpt)
 }
 func patchConfigOptions(ctx context.Context, options *option.Options, name string, configOpt *HiddifyOptions) (*option.Options, error) {
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[*option.Endpoint](2))
-	for _, base := range options.Endpoints {
-		out := base
-		b.Go(base.Tag, func() (*option.Endpoint, error) {
-			err := patchWarp(&out, configOpt, false, nil)
-			if err != nil {
-				return nil, fmt.Errorf("[Warp] patch warp error: %w", err)
-			}
-			// options.Outbounds[i] = base
-			return &out, nil
-		})
-	}
-	if res, err := b.WaitAndGetResult(); err != nil {
-		return nil, err
-	} else {
-		for i, base := range options.Endpoints {
-			options.Endpoints[i] = *res[base.Tag].Value
-		}
-	}
-
-	// fmt.Printf("%s\n", content)
 	return validateResult(ctx, options, name)
 }
 

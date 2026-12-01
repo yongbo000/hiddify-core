@@ -12,13 +12,11 @@ import (
 	sync "sync"
 	"time"
 
-	"github.com/hiddify/hiddify-core/v2/hutils"
 	mDNS "github.com/miekg/dns"
 	C "github.com/sagernet/sing-box/constant"
 	sdns "github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json/badoption"
-	"github.com/sagernet/wireguard-go/hiddify"
 )
 
 const (
@@ -27,7 +25,6 @@ const (
 	DNSLocalTag          = "dns-local"
 	DNSStaticTag         = "dns-static"
 	DNSDirectTag         = "dns-direct"
-	DNSRemoteNoWarpTag   = "dns-remote-no-warp"
 	// DNSBlockTag        = "dns-block"
 	DNSFakeTag         = "dns-fake"
 	DNSTricksDirectTag = "dns-trick-direct"
@@ -41,23 +38,15 @@ const (
 	// OutboundBlockTag          = "block §hide§"
 	OutboundSelectTag         = "select"
 	OutboundURLTestTag        = "lowest"
-	OutboundRoundRobinTag     = "balance"
 	OutboundDNSTag            = "dns-out §hide§"
 	OutboundDirectFragmentTag = "direct-fragment §hide§"
 
-	WARPConfigTag = "🔒 WARP"
-
-	InboundTUNTag    = "tun-in"
-	InboundMixedTag  = "mixed-in"
-	InboundTProxy    = "tproxy-in"
-	InboundRedirect  = "redirect-in"
-	InboundDirectTag = "dns-in"
+	InboundTUNTag = "tun-in"
 )
 
 var (
-	OutboundMainDetour       = OutboundSelectTag
-	OutboundWARPConfigDetour = OutboundDirectFragmentTag
-	PredefinedOutboundTags   = []string{OutboundDirectTag, OutboundBypassTag, OutboundSelectTag, OutboundURLTestTag, OutboundDNSTag, OutboundDirectFragmentTag, WARPConfigTag}
+	OutboundMainDetour     = OutboundSelectTag
+	PredefinedOutboundTags = []string{OutboundDirectTag, OutboundBypassTag, OutboundSelectTag, OutboundURLTestTag, OutboundDNSTag, OutboundDirectFragmentTag}
 )
 
 // TODO include selectors
@@ -80,7 +69,6 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	setLog(&options, hopts)
 	setInbound(&options, hopts)
 	staticIPs := make(map[string][]string)
-	// staticIPs["api.cloudflareclient.com"] = []string{"104.16.192.82", "2606:4700::6810:1854", getRandomWarpIP()}
 	// setNTP(&options)
 	if err := setOutbounds(&options, input, hopts, &staticIPs); err != nil {
 		return nil, err
@@ -131,12 +119,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 	var outbounds []option.Outbound
 	var endpoints []option.Endpoint
 	var tags []string
-	// OutboundMainProxyTag = OutboundSelectTag
-	// inbound==warp over proxies
-	// outbound==proxies over warp
 	OutboundMainDetour = OutboundSelectTag
-	OutboundWARPConfigDetour = OutboundDirectFragmentTag
-	hasPsiphon := false
 	for _, out := range input.Outbounds {
 
 		if contains(PredefinedOutboundTags, out.Tag) {
@@ -160,79 +143,16 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 			if contains([]string{"direct", "bypass", "block"}, out.Tag) {
 				continue
 			}
-			if out.Type == C.TypePsiphon {
-				if hasPsiphon {
-					continue
-				}
-				hasPsiphon = true
-			}
 			if !strings.Contains(out.Tag, "§hide§") {
 				tags = append(tags, out.Tag)
 			}
-			// OutboundWARPConfigDetour = OutboundSelectTag
-			out = *patchHiddifyWarpFromConfig(&out, *opt)
 			outbounds = append(outbounds, out)
 		}
 	}
 
-	if opt.Warp.EnableWarp {
-		// wg := getOrGenerateWarpLocallyIfNeeded(&opt.Warp)
-
-		// out, err := GenerateWarpSingbox(wg, opt.Warp.CleanIP, opt.Warp.CleanPort, &option.WireGuardHiddify{
-		// 	FakePackets:      opt.Warp.FakePackets,
-		// 	FakePacketsSize:  opt.Warp.FakePacketSize,
-		// 	FakePacketsDelay: opt.Warp.FakePacketDelay,
-		// 	FakePacketsMode:  opt.Warp.FakePacketMode,
-		// })
-		out, err := GenerateWarpSingboxNew("p1", &hiddify.NoiseOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to generate warp config: %v", err)
-		}
-		out.Tag = WARPConfigTag
-		if opts, ok := out.Options.(*option.WireGuardWARPEndpointOptions); ok {
-			if opt.Warp.Mode == "warp_over_proxy" {
-				opts.Detour = OutboundSelectTag
-				opts.MTU = 1280
-			} else {
-				opts.Detour = OutboundDirectTag
-				opt.MTU = max(opt.MTU, 1340)
-			}
-
-		}
-
-		OutboundMainDetour = WARPConfigTag
-		// patchWarp(out, opt, true, nil)
-		out, err = patchEndpoint(out, *opt, staticIPs)
-		if err != nil {
-			return err
-		}
-		endpoints = append(endpoints, *out)
-	}
 	for _, end := range input.Endpoints {
 		if contains(PredefinedOutboundTags, end.Tag) {
 			continue
-		}
-		if opt.Warp.EnableWarp {
-			if end.Type == C.TypeWARP {
-				if opts, ok := end.Options.(*option.WireGuardWARPEndpointOptions); ok {
-					if opts.UniqueIdentifier == "p1" {
-						continue
-					}
-					if opt.Warp.EnableWarp && opt.Warp.Mode == "warp_over_proxy" {
-						opt.MTU = max(opt.MTU, 1340)
-					}
-				}
-			}
-			if end.Type == C.TypeWireGuard {
-				if opts, ok := end.Options.(*option.WireGuardEndpointOptions); ok {
-					if opts.PrivateKey == opt.Warp.WireguardConfig.PrivateKey {
-						continue
-					}
-					if opt.Warp.EnableWarp && opt.Warp.Mode == "warp_over_proxy" {
-						opt.MTU = max(opt.MTU, 1340)
-					}
-				}
-			}
 		}
 
 		out, err := patchEndpoint(&end, *opt, staticIPs)
@@ -252,55 +172,27 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 			opt.ConnectionTestUrls = []string{opt.ConnectionTestUrl}
 		}
 	}
-	// urlTest := option.Outbound{
-	// 	Type: C.TypeURLTest,
-	// 	Tag:  OutboundURLTestTag,
-	// 	Options: &option.URLTestOutboundOptions{
-	// 		Outbounds: tags,
-	// 		URL:       opt.ConnectionTestUrl,
-	// 		URLs:      opt.ConnectionTestUrls,
-	// 		Interval:  badoption.Duration(opt.URLTestInterval.Duration()),
-	// 		// IdleTimeout: badoption.Duration(opt.URLTestIdleTimeout.Duration()),
-	// 		Tolerance:                 1,
-	// 		IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
-	// 		InterruptExistConnections: true,
-	// 	},
-	// }
+	if len(tags) == 0 {
+		return fmt.Errorf("no outbounds or endpoints found")
+	}
+
+	// A single URLTest group replaces the previous balancer + URLTest +
+	// round-robin trio. The balancer outbound is not part of this slim build.
 	urlTest := option.Outbound{
-		Type: C.TypeBalancer,
+		Type: C.TypeURLTest,
 		Tag:  OutboundURLTestTag,
-		Options: &option.BalancerOutboundOptions{
-			Outbounds:            tags,
-			Strategy:             "lowest-delay",
-			DelayAcceptableRatio: 2,
-			// URL:       opt.ConnectionTestUrl,
-			// URLs:      opt.ConnectionTestUrls,
-			// Interval:  badoption.Duration(opt.URLTestInterval.Duration()),
-			// IdleTimeout: badoption.Duration(opt.URLTestIdleTimeout.Duration()),
-			Tolerance: 1,
-			// IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
-			InterruptExistConnections: true,
+		Options: &option.URLTestOutboundOptions{
+			Outbounds:                 tags,
+			URL:                       opt.ConnectionTestUrl,
+			URLs:                      opt.ConnectionTestUrls,
+			Interval:                  badoption.Duration(opt.URLTestInterval.Duration()),
+			IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
+			Tolerance:                 1,
+			InterruptExistConnections: false,
 		},
 	}
 
-	balancer := option.Outbound{
-		Type: C.TypeBalancer,
-		Tag:  OutboundRoundRobinTag,
-		Options: &option.BalancerOutboundOptions{
-			Outbounds:            tags,
-			Strategy:             opt.BalancerStrategy,
-			DelayAcceptableRatio: 2,
-			// URL:       opt.ConnectionTestUrl,
-			// URLs:      opt.ConnectionTestUrls,
-			// Interval:  badoption.Duration(opt.URLTestInterval.Duration()),
-			// IdleTimeout: badoption.Duration(opt.URLTestIdleTimeout.Duration()),
-			Tolerance: 1,
-			// IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
-			InterruptExistConnections: true,
-		},
-	}
 	defaultSelect := tags[0]
-
 	for _, tag := range tags {
 		if strings.Contains(tag, "§default§") {
 			defaultSelect = "§default§"
@@ -309,17 +201,11 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 
 	selectorTags := tags
 	if len(tags) > 1 {
-		if OutboundMainDetour == WARPConfigTag {
-			outbounds = append([]option.Outbound{urlTest}, outbounds...)
-			selectorTags = append([]string{urlTest.Tag}, selectorTags...)
-			defaultSelect = urlTest.Tag
-		} else {
-			outbounds = append([]option.Outbound{balancer, urlTest}, outbounds...)
-			selectorTags = append([]string{urlTest.Tag, balancer.Tag}, selectorTags...)
-			defaultSelect = balancer.Tag
-
-		}
+		outbounds = append([]option.Outbound{urlTest}, outbounds...)
+		selectorTags = append([]string{urlTest.Tag}, selectorTags...)
+		defaultSelect = urlTest.Tag
 	}
+
 	selector := option.Outbound{
 		Type: C.TypeSelector,
 		Tag:  OutboundSelectTag,
@@ -339,21 +225,6 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 				Tag:     OutboundDirectTag,
 				Type:    C.TypeDirect,
 				Options: &option.DirectOutboundOptions{},
-			},
-			{
-				Tag:  OutboundDirectFragmentTag,
-				Type: C.TypeDirect,
-				Options: &option.DirectOutboundOptions{
-					DialerOptions: option.DialerOptions{
-						TCPFastOpen: false,
-
-						TLSFragment: option.TLSFragmentOptions{
-							Enabled: true,
-							Size:    opt.TLSTricks.FragmentSize,
-							Sleep:   opt.TLSTricks.FragmentSleep,
-						},
-					},
-				},
 			},
 		}...,
 	)
@@ -385,32 +256,24 @@ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
 			hopt.ConnectionTestUrls = []string{hopt.ConnectionTestUrl}
 		}
 	}
-	if hopt.EnableClashApi {
-		if hopt.ClashApiSecret == "" {
-			hopt.ClashApiSecret = generateRandomString(16)
-		}
-		options.Experimental = &option.ExperimentalOptions{
-			UnifiedDelay: &option.UnifiedDelayOptions{
-				Enabled: true,
-			},
-			ClashAPI: &option.ClashAPIOptions{
-				ExternalController: fmt.Sprintf("%s:%d", "127.0.0.1", hopt.ClashApiPort),
-				Secret:             hopt.ClashApiSecret,
-			},
-
-			CacheFile: &option.CacheFileOptions{
-				Enabled:         true,
-				StoreWARPConfig: true,
-				Path:            "data/clash.db",
-			},
-
-			Monitoring: &option.MonitoringOptions{
-				URLs:           hopt.ConnectionTestUrls,
-				Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
-				DebounceWindow: badoption.Duration(time.Millisecond * 500),
-				IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
-			},
-		}
+	// UnifiedDelay, CacheFile and Monitoring are enabled unconditionally now
+	// that the Clash API is no longer part of the build. CacheFile combats
+	// repeated rule-set downloads; Monitoring drives URLTest/group state.
+	options.Experimental = &option.ExperimentalOptions{
+		UnifiedDelay: &option.UnifiedDelayOptions{
+			Enabled: true,
+		},
+		CacheFile: &option.CacheFileOptions{
+			Enabled:         true,
+			StoreWARPConfig: false,
+			Path:            "data/clash.db",
+		},
+		Monitoring: &option.MonitoringOptions{
+			URLs:           hopt.ConnectionTestUrls,
+			Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
+			DebounceWindow: badoption.Duration(time.Millisecond * 500),
+			IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
+		},
 	}
 }
 
@@ -431,12 +294,8 @@ func isIPv6Supported() bool {
 	return err == nil
 }
 func setInbound(options *option.Options, hopt *HiddifyOptions) {
-	// var inboundDomainStrategy option.DomainStrategy
-	// if !opt.ResolveDestination {
-	// 	inboundDomainStrategy = option.DomainStrategy(dns.DomainStrategyAsIS)
-	// } else {
-	// 	inboundDomainStrategy = opt.IPv6Mode
-	// }
+	// This build ships only the TUN inbound. redirect/tproxy/mixed/dns inbounds
+	// were removed from the registry, so generating them would fail at startup.
 	ipv6Enable := isIPv6Supported()
 	if hopt.EnableTun {
 
@@ -445,10 +304,6 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) {
 			MTU:         hopt.MTU,
 			AutoRoute:   true,
 			StrictRoute: hopt.StrictRoute,
-
-			// EndpointIndependentNat: true,
-			// GSO:                    runtime.GOOS != "windows",
-
 		}
 		tunInbound := option.Inbound{
 			Type: C.TypeTun,
@@ -456,109 +311,12 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) {
 
 			Options: &opts,
 		}
-		// switch hopt.IPv6Mode {
-		// case option.DomainStrategy(dns.DomainStrategyUseIPv4):
-		// 	opts.Address = []netip.Prefix{
-		// 		netip.MustParsePrefix("172.19.0.1/28"),
-		// 	}
-		// case option.DomainStrategy(dns.DomainStrategyUseIPv6):
-		// 	opts.Address = []netip.Prefix{
-		// 		netip.MustParsePrefix("fdfe:dcba:9876::1/126"),
-		// 	}
-		// default:
-
-		// }
 		opts.Address = []netip.Prefix{netip.MustParsePrefix("172.19.0.1/28")}
 		if ipv6Enable {
 			opts.Address = append(opts.Address, netip.MustParsePrefix("fdfe:dcba:9876::1/126"))
 		}
 
 		options.Inbounds = append(options.Inbounds, tunInbound)
-
-	}
-
-	binds := []string{}
-
-	if hopt.AllowConnectionFromLAN {
-		if ipv6Enable {
-			binds = append(binds, "::")
-		} else {
-			binds = append(binds, "0.0.0.0")
-		}
-	} else {
-		if ipv6Enable {
-			binds = append(binds, "::1")
-		}
-		binds = append(binds, "127.0.0.1")
-	}
-
-	for _, bind := range binds {
-		addr := badoption.Addr(netip.MustParseAddr(bind))
-
-		options.Inbounds = append(
-			options.Inbounds,
-			option.Inbound{
-				Type: C.TypeMixed,
-				Tag:  InboundMixedTag + bind,
-				Options: &option.HTTPMixedInboundOptions{
-					ListenOptions: option.ListenOptions{
-						Listen:     &addr,
-						ListenPort: hopt.MixedPort,
-						// InboundOptions: option.InboundOptions{
-						// 	SniffEnabled:             true,
-						// 	SniffOverrideDestination: true,
-						// 	DomainStrategy:           inboundDomainStrategy,
-						// },
-					},
-					SetSystemProxy: hopt.SetSystemProxy,
-				},
-			},
-		)
-		if C.IsLinux && !C.IsAndroid && hopt.TProxyPort > 0 && hutils.IsAdmin() {
-			options.Inbounds = append(
-				options.Inbounds,
-				option.Inbound{
-					Type: C.TypeTProxy,
-					Tag:  InboundTProxy + bind,
-					Options: &option.TProxyInboundOptions{
-						ListenOptions: option.ListenOptions{
-							Listen:     &addr,
-							ListenPort: hopt.TProxyPort,
-						},
-					},
-				},
-			)
-		}
-		if (C.IsLinux || C.IsDarwin) && !C.IsAndroid && hopt.RedirectPort > 0 {
-			options.Inbounds = append(
-				options.Inbounds,
-				option.Inbound{
-					Type: C.TypeRedirect,
-					Tag:  InboundRedirect + bind,
-					Options: &option.RedirectInboundOptions{
-						ListenOptions: option.ListenOptions{
-							Listen:     &addr,
-							ListenPort: hopt.RedirectPort,
-						},
-					},
-				},
-			)
-		}
-		if hopt.DirectPort > 0 {
-			options.Inbounds = append(
-				options.Inbounds,
-				option.Inbound{
-					Type: C.TypeDirect,
-					Tag:  InboundDirectTag + bind,
-					Options: &option.DirectInboundOptions{
-						ListenOptions: option.ListenOptions{
-							Listen:     &addr,
-							ListenPort: hopt.DirectPort,
-						},
-					},
-				},
-			)
-		}
 	}
 }
 
@@ -1036,8 +794,8 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		finalOutbound = OutboundDirectTag
 	}
 	options.Route = &option.RouteOptions{
-		Rules:               routeRules,
-		Final:               finalOutbound,
+		Rules: routeRules,
+		Final: finalOutbound,
 		// iOS: must auto-detect+bind the physical interface, otherwise the
 		// extension's own outbound sockets loop back into the TUN.
 		AutoDetectInterface: !C.IsAndroid && (hopt.EnableTun || hopt.EnableTunService),
@@ -1162,20 +920,6 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	}
 	// }
 	return nil
-}
-
-func patchHiddifyWarpFromConfig(out *option.Outbound, opt HiddifyOptions) *option.Outbound {
-	if out.Type == C.TypePsiphon {
-		return out
-	}
-	if opt.Warp.EnableWarp && opt.Warp.Mode == "proxy_over_warp" {
-		if opts, ok := out.Options.(option.DialerOptionsWrapper); ok {
-			dialer := opts.TakeDialerOptions()
-			dialer.Detour = WARPConfigTag
-			opts.ReplaceDialerOptions(dialer)
-		}
-	}
-	return out
 }
 
 var (

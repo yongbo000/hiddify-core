@@ -24,7 +24,6 @@ var DnsDirectTags = []string{
 var DnsRemoteTags = []string{
 	DNSRemoteTag,
 	DNSRemoteTagFallback,
-	DNSTricksDirectTag,
 }
 
 var DEFAULT_DNS_TTL = uint32(60 * 60 * 24)
@@ -62,21 +61,9 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	if err != nil {
 		return err
 	}
-	remote_no_warp_dns, err := getDNSServerOptions(DNSRemoteNoWarpTag, opt.RemoteDnsAddress, DNSDirectTag, OutboundWARPConfigDetour)
-	if err != nil {
-		return err
-	}
-
-	direct_detour := OutboundDirectFragmentTag
-	if strings.HasPrefix(opt.DirectDnsAddress, "udp://") || !strings.Contains(opt.DirectDnsAddress, "://") {
-		direct_detour = ""
-	}
-
-	direct_dns, err := getDNSServerOptions(DNSDirectTag, opt.DirectDnsAddress, DNSLocalTag, direct_detour)
-	if err != nil {
-		return err
-	}
-	trick_dns, err := getDNSServerOptions(DNSTricksDirectTag, "https://dns.cloudflare.com/dns-query#fragment=300", DNSDirectTag, OutboundDirectFragmentTag)
+	// Direct DNS always dials directly; the direct-fragment outbound was
+	// removed from this build.
+	direct_dns, err := getDNSServerOptions(DNSDirectTag, opt.DirectDnsAddress, DNSLocalTag, "")
 	if err != nil {
 		return err
 	}
@@ -115,10 +102,8 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 				*static_dns,
 				*remote_dns,
 				*remote_dns_fallback,
-				*trick_dns,
 				*direct_dns,
 				*local_dns,
-				*remote_no_warp_dns,
 				// *multi_dns_direct,
 				// *multi_dns_remote,
 				// *block_dns,
@@ -234,24 +219,6 @@ func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.Def
 	// 	}
 	// }
 
-	forceDirectRules = append(forceDirectRules,
-		option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
-				Domain: []string{"api.cloudflareclient.com"},
-			},
-			DNSRuleAction: option.DNSRuleAction{
-				Action: C.RuleActionTypeRoute,
-				RouteOptions: option.DNSRouteActionOptions{
-					Server:         DNSRemoteNoWarpTag,
-					Strategy:       hopt.DirectDnsDomainStrategy,
-					BypassIfFailed: false,
-					RewriteTTL:     &DEFAULT_DNS_TTL,
-				},
-			},
-		},
-	)
-
-	dnsMap["api.cloudflareclient.com"] = ""
 	for _, url := range hopt.ConnectionTestUrls { //To avoid dns bug when using urltest
 		if host, err := getHostnameIfNotIP(url); err == nil {
 			dnsMap[host] = ""
@@ -506,21 +473,6 @@ func getStaticDNSServerOptions(tag string, staticIps *map[string][]string) (*opt
 		Type: C.DNSTypeHosts,
 		Options: &option.HostsDNSServerOptions{
 			Predefined: &domain_ips,
-		},
-	}
-	return &o, nil
-}
-func getMultiDnsServerOptions(tag string, servers []string, parallel bool) (*option.DNSServerOptions, error) {
-	o := option.DNSServerOptions{
-		Tag:  tag,
-		Type: C.DNSTypeMulti,
-		Options: &option.MultiDNSServerOptions{
-			Servers:  servers,
-			Parallel: parallel,
-			IgnoreRanges: []badoption.Prefix{
-				badoption.Prefix(netip.MustParsePrefix("10.10.34.0/24")),
-				badoption.Prefix(netip.MustParsePrefix("001:4188:2:600::/64")),
-			},
 		},
 	}
 	return &o, nil

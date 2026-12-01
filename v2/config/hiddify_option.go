@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	dns "github.com/sagernet/sing-dns"
 )
 
 type HiddifyOptions struct {
@@ -23,12 +23,10 @@ type HiddifyOptions struct {
 	BalancerStrategy        string `json:"balancer-strategy,omitempty" overridable:"true"`
 	// GeoIPPath        string      `json:"geoip-path"`
 	// GeoSitePath      string      `json:"geosite-path"`
-	Rules     []Rule      `json:"rules,omitempty" overridable:"true"`
-	Warp      WarpOptions `json:"warp,omitempty"`
-	Warp2     WarpOptions `json:"warp2,omitempty"`
-	Mux       MuxOptions  `json:"mux,omitempty" overridable:"true"`
-	TLSTricks TLSTricks   `json:"tls-tricks,omitempty"`
-	EnableNTP bool        `json:"enable-ntp,omitempty"`
+	Rules     []Rule     `json:"rules,omitempty" overridable:"true"`
+	Mux       MuxOptions `json:"mux,omitempty" overridable:"true"`
+	TLSTricks TLSTricks  `json:"tls-tricks,omitempty"`
+	EnableNTP bool       `json:"enable-ntp,omitempty"`
 
 	DNSOptions
 	InboundOptions
@@ -90,29 +88,14 @@ type MuxOptions struct {
 	Protocol   string `json:"protocol,omitempty" overridable:"true"`
 }
 
-type WarpOptions struct {
-	Id                 string              `json:"id,omitempty"`
-	EnableWarp         bool                `json:"enable,omitempty"`
-	Mode               string              `json:"mode,omitempty"`
-	WireguardConfigStr string              `json:"wireguard-config,omitempty"`
-	WireguardConfig    WarpWireguardConfig `json:"wireguardConfig,omitempty"` // TODO check
-	FakePackets        string              `json:"noise,omitempty"`
-	FakePacketSize     string              `json:"noise-size,omitempty"`
-	FakePacketDelay    string              `json:"noise-delay,omitempty"`
-	FakePacketMode     string              `json:"noise-mode,omitempty"`
-	CleanIP            string              `json:"clean-ip,omitempty"`
-	CleanPort          uint16              `json:"clean-port,omitempty"`
-	Account            WarpAccount
-}
-
 func DefaultHiddifyOptions() *HiddifyOptions {
 	return &HiddifyOptions{
 		EnableNTP: true,
 		DNSOptions: DNSOptions{
 			RemoteDnsAddress:        "1.1.1.1",
-			RemoteDnsDomainStrategy: option.DomainStrategy(dns.DomainStrategyAsIS),
+			RemoteDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
 			DirectDnsAddress:        "1.1.1.1",
-			DirectDnsDomainStrategy: option.DomainStrategy(dns.DomainStrategyAsIS),
+			DirectDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
 			IndependentDNSCache:     false,
 			EnableFakeDNS:           false,
 			// EnableDNSRouting:        false,
@@ -135,7 +118,7 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 		},
 		RouteOptions: RouteOptions{
 			ResolveDestination:     false,
-			IPv6Mode:               option.DomainStrategy(dns.DomainStrategyAsIS),
+			IPv6Mode:               option.DomainStrategy(C.DomainStrategyAsIS),
 			BypassLAN:              false,
 			AllowConnectionFromLAN: false,
 		},
