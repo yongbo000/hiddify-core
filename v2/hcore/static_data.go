@@ -29,10 +29,14 @@ type HiddifyInstance struct {
 	debug                     bool
 	ListenPort                uint16
 	BaseContext               context.Context
-	endPauseTimer             *time.Timer // only for ios
+	endPauseTimer             *time.Timer // only for ios, guarded by pauseMu
 
 	logLevel LogLevel
 }
+
+// pauseMu serializes Pause()/Wake() so the iOS fallback end-pause timer
+// cannot be created twice or fired after a wake.
+var pauseMu sync.Mutex
 
 var static = &HiddifyInstance{
 	CoreState:                 CoreStates_STOPPED,

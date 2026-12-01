@@ -110,7 +110,7 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 			TUNStack:       "mixed",
 		},
 		URLTestOptions: URLTestOptions{
-			ConnectionTestUrl: "http://cp.cloudflare.com/",
+			ConnectionTestUrl: "https://cp.cloudflare.com",
 			URLTestInterval:   DurationInSeconds(600),
 			// URLTestIdleTimeout: DurationInSeconds(6000),
 		},

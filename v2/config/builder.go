@@ -2,14 +2,11 @@ package config
 
 import (
 	context "context"
-	"encoding/base64"
 	"fmt"
-	"math/rand"
 	"net"
 	"net/netip"
 	"net/url"
 	"strings"
-	sync "sync"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -166,10 +163,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		endpoints = append(endpoints, *out)
 	}
 	if len(opt.ConnectionTestUrls) == 0 {
-		opt.ConnectionTestUrls = []string{opt.ConnectionTestUrl, "https://www.google.com/generate_204", "http://captive.apple.com/generate_204", "https://cp.cloudflare.com"}
-		if isBlockedConnectionTestUrl(opt.ConnectionTestUrl) {
-			opt.ConnectionTestUrls = []string{opt.ConnectionTestUrl}
-		}
+		opt.ConnectionTestUrls = defaultConnectionTestURLs(opt.ConnectionTestUrl)
 	}
 	if len(tags) == 0 {
 		return fmt.Errorf("no outbounds or endpoints found")
@@ -177,32 +171,75 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 
 	// A single URLTest group replaces the previous balancer + URLTest +
 	// round-robin trio. The balancer outbound is not part of this slim build.
+	//
+	// Restricted split-tunnel WireGuard endpoints are excluded from the latency
+	// group: probing an Internet URL through a tunnel that only carries a few
+	// private CIDRs can never succeed (SkipURLTest returns true for them), so
+	// including them would permanently pin `lowest` to a dead member and hijack
+	// the default selection in a mixed WireGuard + VLESS Reality profile.
+	urlTestTags := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		isRestrictedEndpoint := false
+		for _, endpoint := range endpoints {
+			if endpoint.Tag == tag && isRestrictedWireGuardEndpoint(endpoint) {
+				isRestrictedEndpoint = true
+				break
+			}
+		}
+		if !isRestrictedEndpoint {
+			urlTestTags = append(urlTestTags, tag)
+		}
+	}
+
+	// URLTest.URL is the primary probe and must be HTTPS even when an
+	// old persisted config still carries a plaintext http ConnectionTestUrl:
+	// the hardened list filters http out, so its first entry is the best
+	// censored-network-safe choice.
+	urlTestURL := opt.ConnectionTestUrl
+	if len(opt.ConnectionTestUrls) > 0 {
+		urlTestURL = opt.ConnectionTestUrls[0]
+	}
 	urlTest := option.Outbound{
 		Type: C.TypeURLTest,
 		Tag:  OutboundURLTestTag,
 		Options: &option.URLTestOutboundOptions{
-			Outbounds:                 tags,
-			URL:                       opt.ConnectionTestUrl,
+			Outbounds:                 urlTestTags,
+			URL:                       urlTestURL,
 			URLs:                      opt.ConnectionTestUrls,
 			Interval:                  badoption.Duration(opt.URLTestInterval.Duration()),
 			IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
-			Tolerance:                 1,
+			Tolerance:                 50,
 			InterruptExistConnections: false,
 		},
 	}
 
-	defaultSelect := tags[0]
+	// An explicit §default§ marker always wins. Otherwise prefer the latency
+	// group, then a single testable outbound (so VLESS beats a restricted
+	// split-tunnel WireGuard endpoint), then the only remaining tag.
+	explicitDefault := ""
 	for _, tag := range tags {
 		if strings.Contains(tag, "§default§") {
-			defaultSelect = "§default§"
+			explicitDefault = tag
+			break
 		}
 	}
 
 	selectorTags := tags
-	if len(tags) > 1 {
+	if len(urlTestTags) > 1 {
 		outbounds = append([]option.Outbound{urlTest}, outbounds...)
 		selectorTags = append([]string{urlTest.Tag}, selectorTags...)
+	}
+
+	var defaultSelect string
+	switch {
+	case explicitDefault != "":
+		defaultSelect = explicitDefault
+	case len(urlTestTags) > 1:
 		defaultSelect = urlTest.Tag
+	case len(urlTestTags) > 0:
+		defaultSelect = urlTestTags[0]
+	default:
+		defaultSelect = tags[0]
 	}
 
 	selector := option.Outbound{
@@ -231,12 +268,70 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 	return nil
 }
 
-func isBlockedConnectionTestUrl(d string) bool {
-	u, err := url.Parse(d)
-	if err != nil {
+// defaultConnectionTestURLs returns the HTTPS-only, deduplicated URL test
+// targets. Plaintext http:// targets (including the historic
+// http://captive.apple.com default) are dropped: they can be transparently
+// hijacked by captive portals and report a false "healthy" result, and some
+// networks block port 80 entirely.
+func defaultConnectionTestURLs(connectionTestURL string) []string {
+	candidates := removeDuplicateStr([]string{
+		connectionTestURL,
+		"https://www.gstatic.com/generate_204",
+		"https://cp.cloudflare.com",
+		"https://www.google.com/generate_204",
+	})
+	urls := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == "" || !strings.HasPrefix(strings.ToLower(candidate), "https://") {
+			continue
+		}
+		urls = append(urls, candidate)
+	}
+	return urls
+}
+
+func removeDuplicateStr(strSlice []string) []string {
+	allKeys := make(map[string]bool, len(strSlice))
+	list := make([]string, 0, len(strSlice))
+	for _, item := range strSlice {
+		if allKeys[item] {
+			continue
+		}
+		allKeys[item] = true
+		list = append(list, item)
+	}
+	return list
+}
+
+// isRestrictedWireGuardEndpoint reports whether an endpoint is a split-tunnel
+// WireGuard endpoint: it has at least one AllowedIPs prefix and none of them is
+// a /0 (full-range) prefix.
+func isRestrictedWireGuardEndpoint(ep option.Endpoint) bool {
+	if ep.Type != C.TypeWireGuard {
 		return false
 	}
-	return isBlockedDomain(u.Host)
+	var wgOptions *option.WireGuardEndpointOptions
+	switch opts := ep.Options.(type) {
+	case *option.WireGuardEndpointOptions:
+		wgOptions = opts
+	case option.WireGuardEndpointOptions:
+		wgOptions = &opts
+	default:
+		return false
+	}
+	if wgOptions == nil {
+		return false
+	}
+	hasPrefix := false
+	for _, peer := range wgOptions.Peers {
+		for _, allowedIP := range peer.AllowedIPs {
+			if allowedIP.Bits() == 0 {
+				return false
+			}
+			hasPrefix = true
+		}
+	}
+	return hasPrefix
 }
 
 func contains(slice []string, item string) bool {
@@ -250,10 +345,7 @@ func contains(slice []string, item string) bool {
 
 func setExperimental(options *option.Options, hopt *HiddifyOptions) {
 	if len(hopt.ConnectionTestUrls) == 0 {
-		hopt.ConnectionTestUrls = []string{hopt.ConnectionTestUrl, "http://captive.apple.com/generate_204", "https://cp.cloudflare.com", "https://google.com/generate_204"}
-		if isBlockedConnectionTestUrl(hopt.ConnectionTestUrl) {
-			hopt.ConnectionTestUrls = []string{hopt.ConnectionTestUrl}
-		}
+		hopt.ConnectionTestUrls = defaultConnectionTestURLs(hopt.ConnectionTestUrl)
 	}
 	// UnifiedDelay, CacheFile and Monitoring are enabled unconditionally now
 	// that the Clash API is no longer part of the build. CacheFile combats
@@ -433,28 +525,16 @@ func splitTunnelRouteOutbound(options *option.Options, pure bool) string {
 // splitTunnelEndpointTag returns the tag of the WireGuard endpoint that owns
 // the restricted AllowedIPs, or "" when there is none.
 func splitTunnelEndpointTag(options *option.Options) string {
+	if options == nil {
+		return ""
+	}
 	for _, endpoint := range options.Endpoints {
-		if endpoint.Type != C.TypeWireGuard || endpoint.Tag == "" {
+		if endpoint.Tag == "" {
 			continue
 		}
-		wgOptions, isWireGuard := endpoint.Options.(*option.WireGuardEndpointOptions)
-		if !isWireGuard || wgOptions == nil {
-			continue
-		}
-		restricted := false
-		for _, peer := range wgOptions.Peers {
-			for _, allowedIP := range peer.AllowedIPs {
-				if allowedIP.Bits() == 0 {
-					restricted = false
-					goto nextEndpoint
-				}
-				restricted = true
-			}
-		}
-		if restricted {
+		if isRestrictedWireGuardEndpoint(endpoint) {
 			return endpoint.Tag
 		}
-	nextEndpoint:
 	}
 	return ""
 }
@@ -587,6 +667,24 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		})
 	}
 
+	if hopt.BlockAds {
+		// Ad/malware domains must be rejected BEFORE the catch-all DoH rules
+		// below, otherwise the unconditional dns-direct (pure split tunnel) or
+		// dns-remote rule matches first and this reject is dead code.
+		rejectRCode := option.DNSRCode(sdns.RcodeRefused)
+		dnsRules = append(dnsRules, option.DefaultDNSRule{
+			RawDefaultDNSRule: option.RawDefaultDNSRule{
+				RuleSet: blockAdsDomainRuleSetTags(),
+			},
+			DNSRuleAction: option.DNSRuleAction{
+				Action: C.RuleActionTypePredefined,
+				PredefinedOptions: option.DNSRouteActionPredefined{
+					Rcode: &rejectRCode,
+				},
+			},
+		})
+	}
+
 	if pureSplitTunnel {
 		// Domestic encrypted DoH for every query, whichever pool answers: the
 		// 8.8.8.8 / 1.1.1.1 resolvers are unreachable without a proxy.
@@ -685,18 +783,6 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 				},
 			},
 		})
-		rejectRCode := option.DNSRCode(sdns.RcodeRefused)
-		dnsRules = append(dnsRules, option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
-				RuleSet: blockAdsDomainRuleSetTags(),
-			},
-			DNSRuleAction: option.DNSRuleAction{
-				Action: C.RuleActionTypePredefined,
-				PredefinedOptions: option.DNSRouteActionPredefined{
-					Rcode: &rejectRCode,
-				},
-			},
-		})
 	}
 
 	if hopt.RouteOptions.BlockQuic {
@@ -719,20 +805,9 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	finalOutbound := OutboundMainDetour
 	if pureSplitTunnel {
 		// Only the listed CIDRs belong to the tunnel; anything else (including
-		// the encrypted DoH used to resolve them) must go out directly.
+		// the encrypted DoH used to resolve them) must go out directly. Final
+		// already does this, so no conditionless catch-all route rule is needed.
 		finalOutbound = OutboundDirectTag
-		routeRules = append(routeRules, option.Rule{
-			Type: C.RuleTypeDefault,
-			DefaultOptions: option.DefaultRule{
-				RawDefaultRule: option.RawDefaultRule{},
-				RuleAction: option.RuleAction{
-					Action: C.RuleActionTypeRoute,
-					RouteOptions: option.RouteActionOptions{
-						Outbound: OutboundDirectTag,
-					},
-				},
-			},
-		})
 	}
 
 	options.Route = &option.RouteOptions{
@@ -763,111 +838,4 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		}
 	}
 	return nil
-}
-
-var (
-	ipMaps      = map[string][]string{}
-	ipMapsMutex sync.Mutex
-)
-
-func getIPs(domains ...string) []string {
-	var wg sync.WaitGroup
-	resChan := make(chan string, len(domains)*10) // Collect both IPv4 and IPv6
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-
-	for _, d := range domains {
-		wg.Add(1)
-		go func(domain string) {
-			defer wg.Done()
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", domain)
-			if err != nil {
-				return
-			}
-			for _, ip := range ips {
-				ipStr := ip.String()
-				if !isBlockedIP(ipStr) {
-					resChan <- ipStr
-				}
-			}
-		}(d)
-	}
-
-	go func() {
-		wg.Wait()
-		close(resChan)
-	}()
-
-	var res []string
-	for ip := range resChan {
-		res = append(res, ip)
-	}
-	if len(res) == 0 && ipMaps[domains[0]] != nil {
-		return ipMaps[domains[0]]
-	}
-	ipMapsMutex.Lock()
-	ipMaps[domains[0]] = res
-	ipMapsMutex.Unlock()
-
-	return res
-}
-
-func isBlockedDomain(domain string) bool {
-	if strings.HasPrefix("full:", domain) {
-		return false
-	}
-	if strings.Contains(domain, "instagram") || strings.Contains(domain, "facebook") || strings.Contains(domain, "telegram") || strings.Contains(domain, "t.me") {
-		return true
-	}
-	ips := getIPs(domain)
-	if len(ips) == 0 {
-		// fmt.Println(err)
-		return true
-	}
-
-	// // Print the IP addresses associated with the domain
-	// fmt.Printf("IP addresses for %s:\n", domain)
-	// for _, ip := range ips {
-	// 	if isBlockedIP(ip) {
-	// 		return true
-	// 	}
-	// }
-	return false
-}
-
-func isBlockedIP(ip string) bool {
-	if strings.HasPrefix(ip, "10.") || strings.HasPrefix(ip, "2001:4188:2:600:10") {
-		return true
-	}
-	return false
-}
-
-func removeDuplicateStr(strSlice []string) []string {
-	allKeys := make(map[string]bool)
-	list := []string{}
-	for _, item := range strSlice {
-		if _, value := allKeys[item]; !value {
-			allKeys[item] = true
-			list = append(list, item)
-		}
-	}
-	return list
-}
-
-func generateRandomString(length int) string {
-	// Determine the number of bytes needed
-	bytesNeeded := (length*6 + 7) / 8
-
-	// Generate random bytes
-	randomBytes := make([]byte, bytesNeeded)
-	_, err := rand.Read(randomBytes)
-	if err != nil {
-		return "hiddify"
-	}
-
-	// Encode random bytes to base64
-	randomString := base64.URLEncoding.EncodeToString(randomBytes)
-
-	// Trim padding characters and return the string
-	return randomString[:length]
 }
