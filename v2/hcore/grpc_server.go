@@ -163,10 +163,31 @@ var (
 	grpcServer map[SetupMode]*grpc.Server = make(map[SetupMode]*grpc.Server)
 	caCertPool                            = x509.NewCertPool()
 	mu                                    = sync.Mutex{}
+	// grpcServerMu guards only the grpcServer map. It is deliberately separate
+	// from mu (held for the whole Setup call) so that StartGrpcServerByMode can
+	// be reached from Setup without deadlocking.
+	grpcServerMu = sync.Mutex{}
 )
 
 // StartGrpcServerByMode starts a gRPC server on the specified address with mTLS.
+//
+// The listener is created *before* the server is published into grpcServer:
+// a failed listen must never leave a stale pointer behind. Conversely, once
+// srv.Serve returns (e.g. iOS suspended the process and the OS reclaimed the
+// loopback listener) the entry is removed again so that the next MobileSetup
+// can rebuild the socket from scratch.
 func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server, error) {
+	// Reuse an already running server for this mode. Done before the port
+	// probe so that the running server's own socket is not mistaken for a
+	// foreign process occupying the port.
+	grpcServerMu.Lock()
+	if existing, exists := grpcServer[mode]; exists && existing != nil {
+		grpcServerMu.Unlock()
+		Log(LogLevel_WARNING, LogType_CORE, "grpcServer already started")
+		return existing, nil
+	}
+	grpcServerMu.Unlock()
+
 	// Validate the listen address
 	if !strings.Contains(listenAddressG, ":") {
 		return nil, fmt.Errorf("invalid listen address (no port): %s", listenAddressG)
@@ -180,81 +201,118 @@ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server,
 	if hutils.IsPortInUse(uint16(port)) {
 		return nil, fmt.Errorf("port %s is already in use", portStr)
 	}
-	// Fetch the server private key and public key from the database
-	if _, exists := grpcServer[mode]; exists {
-		Log(LogLevel_WARNING, LogType_CORE, "grpcServer already started")
-		return grpcServer[mode], nil
+
+	srv, err := newGrpcServerByMode(mode)
+	if err != nil {
+		return nil, err
 	}
 
-	if mode == SetupMode_GRPC_BACKGROUND_INSECURE || mode == SetupMode_GRPC_NORMAL_INSECURE {
-		grpcServer[mode] = grpc.NewServer()
-	} else {
-		table := db.GetTable[hcommon.AppSettings]()
-		Log(LogLevel_DEBUG, LogType_CORE, table)
-		grpcServerPrivateKey, err := table.Get("grpc_server_private_key")
-		grpcServerPublicKey, err2 := table.Get("grpc_server_public_key")
-		if err != nil || err2 != nil {
-			Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("failed to get grpc_server_private_key and grpc_server_public_key from database: %v %v\n", err, err2))
-			certpair, err = hutils.GenerateCertificatePair()
-			if err != nil {
-				Log(LogLevel_ERROR, LogType_CORE, fmt.Sprintf("failed to generate certificate pair: %v", err))
-
-				return nil, err
-			}
-			table.UpdateInsert(
-				&hcommon.AppSettings{Id: "grpc_server_public_key", Value: certpair.Certificate},
-				&hcommon.AppSettings{Id: "grpc_server_private_key", Value: certpair.PrivateKey},
-			)
-		} else {
-			certpair = &hutils.CertificatePair{
-				Certificate: grpcServerPublicKey.Value.([]byte),
-				PrivateKey:  grpcServerPrivateKey.Value.([]byte),
-			}
-		}
-		// Load server certificate and private key
-		serverCert, err := tls.X509KeyPair(certpair.Certificate, certpair.PrivateKey)
-		if err != nil {
-			Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("failed to load server certificate and key: %v\n", err))
-
-			return nil, err
-		}
-
-		// Create TLS credentials for the gRPC server
-		tlsConfig := &tls.Config{
-			Certificates: []tls.Certificate{serverCert},
-			ClientAuth:   tls.RequireAndVerifyClientCert, // Enforce mutual TLS (mTLS)
-			ClientCAs:    caCertPool,                     // Client CAs to verify client certificates
-		}
-
-		// Create a new gRPC server with TLS credentials
-		creds := credentials.NewTLS(tlsConfig)
-		grpcServer[mode] = grpc.NewServer(grpc.Creds(creds))
-	}
-	// Register your gRPC service here
-	RegisterCoreServer(grpcServer[mode], &CoreService{})
-	hello.RegisterHelloServer(grpcServer[mode], &hello.HelloService{})
-	// Listen on the provided address
+	// Listen on the provided address *before* publishing the server, so a
+	// listener failure cannot pollute grpcServer with a dead pointer.
 	lis, err := net.Listen("tcp", listenAddressG)
 	if err != nil {
 		Log(LogLevel_ERROR, LogType_CORE, fmt.Sprintf("failed to listen on %s: %v\n", listenAddressG, err))
 		return nil, err
 	}
+
+	// Register your gRPC service here
+	RegisterCoreServer(srv, &CoreService{})
+	hello.RegisterHelloServer(srv, &hello.HelloService{})
+
+	grpcServerMu.Lock()
+	if existing, exists := grpcServer[mode]; exists && existing != nil {
+		// Another caller won the race; keep the existing server and drop ours.
+		grpcServerMu.Unlock()
+		_ = lis.Close()
+		Log(LogLevel_WARNING, LogType_CORE, "grpcServer already started")
+		return existing, nil
+	}
+	grpcServer[mode] = srv
+	grpcServerMu.Unlock()
+
 	Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("grpcServer started on %s\n", listenAddressG))
 	log.Info("Server listening on %s", listenAddressG)
 
 	// Run the server in a goroutine
 	go func() {
+		defer func() {
+			// The listener is gone (server stopped, or the OS reclaimed the
+			// socket while the app was suspended): drop the dead entry so a
+			// later setup can bind the port again.
+			grpcServerMu.Lock()
+			if current, ok := grpcServer[mode]; ok && current == srv {
+				delete(grpcServer, mode)
+			}
+			grpcServerMu.Unlock()
+		}()
 		defer config.DeferPanicToError("grpcsetup", func(err error) {
 			Log(LogLevel_FATAL, LogType_CORE, err.Error())
 			<-time.After(5 * time.Second)
 		})
-		if err := grpcServer[mode].Serve(lis); err != nil {
+		if err := srv.Serve(lis); err != nil {
 			Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("failed to serve: %v\n", err))
 		}
 		Log(LogLevel_DEBUG, LogType_CORE, "Server stopped")
 	}()
 
-	return grpcServer[mode], nil
+	return srv, nil
+}
+
+// getGrpcServer returns the server registered for mode, if any. The map is
+// mutated concurrently by the Serve goroutine's cleanup, so every read must go
+// through here.
+func getGrpcServer(mode SetupMode) *grpc.Server {
+	grpcServerMu.Lock()
+	defer grpcServerMu.Unlock()
+	return grpcServer[mode]
+}
+
+// newGrpcServerByMode builds an unstarted gRPC server for the given mode.
+func newGrpcServerByMode(mode SetupMode) (*grpc.Server, error) {
+	if mode == SetupMode_GRPC_BACKGROUND_INSECURE || mode == SetupMode_GRPC_NORMAL_INSECURE {
+		return grpc.NewServer(), nil
+	}
+
+	table := db.GetTable[hcommon.AppSettings]()
+	Log(LogLevel_DEBUG, LogType_CORE, table)
+	grpcServerPrivateKey, err := table.Get("grpc_server_private_key")
+	grpcServerPublicKey, err2 := table.Get("grpc_server_public_key")
+	if err != nil || err2 != nil {
+		Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("failed to get grpc_server_private_key and grpc_server_public_key from database: %v %v\n", err, err2))
+		certpair, err = hutils.GenerateCertificatePair()
+		if err != nil {
+			Log(LogLevel_ERROR, LogType_CORE, fmt.Sprintf("failed to generate certificate pair: %v", err))
+
+			return nil, err
+		}
+		table.UpdateInsert(
+			&hcommon.AppSettings{Id: "grpc_server_public_key", Value: certpair.Certificate},
+			&hcommon.AppSettings{Id: "grpc_server_private_key", Value: certpair.PrivateKey},
+		)
+	} else {
+		certpair = &hutils.CertificatePair{
+			Certificate: grpcServerPublicKey.Value.([]byte),
+			PrivateKey:  grpcServerPrivateKey.Value.([]byte),
+		}
+	}
+	// Load server certificate and private key
+	serverCert, err := tls.X509KeyPair(certpair.Certificate, certpair.PrivateKey)
+	if err != nil {
+		Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("failed to load server certificate and key: %v\n", err))
+
+		return nil, err
+	}
+
+	// Create TLS credentials for the gRPC server
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert, // Enforce mutual TLS (mTLS)
+		ClientCAs:    caCertPool,                     // Client CAs to verify client certificates
+	}
+
+	// Create a new gRPC server with TLS credentials
+	creds := credentials.NewTLS(tlsConfig)
+	return grpc.NewServer(grpc.Creds(creds)), nil
 }
 
 // GetGrpcServerPublicKey returns the gRPC server's public key.
@@ -284,10 +342,15 @@ func AddGrpcClientPublicKey(clientPublicKey []byte) error {
 }
 
 func CloseGrpcServer(mode SetupMode) {
-	mu.Lock()
-	defer mu.Unlock()
-	if server, ok := grpcServer[mode]; ok && server != nil {
-		server.Stop()
+	grpcServerMu.Lock()
+	server, ok := grpcServer[mode]
+	if ok {
 		delete(grpcServer, mode)
+	}
+	grpcServerMu.Unlock()
+
+	if ok && server != nil {
+		// Stop outside the lock: Serve's deferred cleanup takes grpcServerMu.
+		server.Stop()
 	}
 }
