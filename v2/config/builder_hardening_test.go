@@ -1,11 +1,13 @@
 package config
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 )
 
 // ---------------------------------------------------------------------------
@@ -314,4 +316,98 @@ func conditionlessRouteRuleIndex(options *option.Options) int {
 		return index
 	}
 	return -1
+}
+
+// ---------------------------------------------------------------------------
+// Full-tunnel AllowedIPs shape: a provider may split 0.0.0.0/0 into the two
+// /1 halves, which must be recognised as full-tunnel rather than split-tunnel.
+// ---------------------------------------------------------------------------
+
+func toPrefixes(cidrs []string) badoption.Listable[netip.Prefix] {
+	prefixes := make(badoption.Listable[netip.Prefix], 0, len(cidrs))
+	for _, cidr := range cidrs {
+		prefixes = append(prefixes, netip.MustParsePrefix(cidr))
+	}
+	return prefixes
+}
+
+func TestRestrictedWireGuardCIDRsFullRangeHalves(t *testing.T) {
+	wireGuardEndpoint := func(addresses []string, allowedIPs []string) option.Endpoint {
+		return option.Endpoint{
+			Type: C.TypeWireGuard,
+			Tag:  "wg",
+			Options: &option.WireGuardEndpointOptions{
+				Address:    toPrefixes(addresses),
+				PrivateKey: "cHJpdmF0ZQ==",
+				Peers: []option.WireGuardPeer{{
+					Address:    "wg.example.com",
+					Port:       51820,
+					PublicKey:  "cHVibGlj",
+					AllowedIPs: toPrefixes(allowedIPs),
+				}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name       string
+		allowedIPs []string
+		wantNil    bool
+		wantCIDRs  []string
+	}{
+		{
+			name:       "IPv4 /1 halves are full-tunnel",
+			allowedIPs: []string{"0.0.0.0/1", "128.0.0.0/1"},
+			wantNil:    true,
+		},
+		{
+			name:       "IPv6 /1 halves are full-tunnel",
+			allowedIPs: []string{"::/1", "8000::/1"},
+			wantNil:    true,
+		},
+		{
+			name:       "single /0 prefix is full-tunnel",
+			allowedIPs: []string{"0.0.0.0/0"},
+			wantNil:    true,
+		},
+		{
+			name:       "restricted LAN range stays split-tunnel",
+			allowedIPs: []string{"10.0.0.0/8"},
+			wantNil:    false,
+			wantCIDRs:  []string{"10.0.0.0/8"},
+		},
+		{
+			name:       "single /1 half stays split-tunnel",
+			allowedIPs: []string{"0.0.0.0/1"},
+			wantNil:    false,
+			wantCIDRs:  []string{"0.0.0.0/1"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint := wireGuardEndpoint([]string{"10.0.0.2/32"}, test.allowedIPs)
+			cidrs := restrictedWireGuardCIDRs([]option.Endpoint{endpoint})
+			if test.wantNil {
+				if cidrs != nil {
+					t.Fatalf("restrictedWireGuardCIDRs() = %v, want nil (full tunnel)", cidrs)
+				}
+				if isRestrictedWireGuardEndpoint(endpoint) {
+					t.Fatal("isRestrictedWireGuardEndpoint() = true, want false for full tunnel")
+				}
+				return
+			}
+			if len(cidrs) != len(test.wantCIDRs) {
+				t.Fatalf("restrictedWireGuardCIDRs() = %v, want %v", cidrs, test.wantCIDRs)
+			}
+			for index, want := range test.wantCIDRs {
+				if cidrs[index] != want {
+					t.Fatalf("restrictedWireGuardCIDRs()[%d] = %q, want %q", index, cidrs[index], want)
+				}
+			}
+			if !isRestrictedWireGuardEndpoint(endpoint) {
+				t.Fatal("isRestrictedWireGuardEndpoint() = false, want true for split tunnel")
+			}
+		})
+	}
 }

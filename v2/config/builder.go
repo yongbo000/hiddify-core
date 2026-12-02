@@ -304,8 +304,8 @@ func removeDuplicateStr(strSlice []string) []string {
 }
 
 // isRestrictedWireGuardEndpoint reports whether an endpoint is a split-tunnel
-// WireGuard endpoint: it has at least one AllowedIPs prefix and none of them is
-// a /0 (full-range) prefix.
+// WireGuard endpoint: it has at least one AllowedIPs prefix and the peers do
+// not cover the full IPv4 or IPv6 range.
 func isRestrictedWireGuardEndpoint(ep option.Endpoint) bool {
 	if ep.Type != C.TypeWireGuard {
 		return false
@@ -322,13 +322,14 @@ func isRestrictedWireGuardEndpoint(ep option.Endpoint) bool {
 	if wgOptions == nil {
 		return false
 	}
+	if wireGuardPeerAllowsFullRange(wgOptions.Peers) {
+		return false
+	}
 	hasPrefix := false
 	for _, peer := range wgOptions.Peers {
-		for _, allowedIP := range peer.AllowedIPs {
-			if allowedIP.Bits() == 0 {
-				return false
-			}
+		if len(peer.AllowedIPs) > 0 {
 			hasPrefix = true
+			break
 		}
 	}
 	return hasPrefix
@@ -426,10 +427,47 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) {
 	}
 }
 
+// wireGuardPeerAllowsFullRange reports whether the peers cover the entire IPv4
+// or the entire IPv6 Internet. Both route shapes are accepted: a single /0
+// prefix, or the two /1 halves that together form the same range (some
+// providers split 0.0.0.0/0 into 0.0.0.0/1 + 128.0.0.0/1).
+func wireGuardPeerAllowsFullRange(peers []option.WireGuardPeer) bool {
+	var (
+		ipv4HalfLow  bool
+		ipv4HalfHigh bool
+		ipv6HalfLow  bool
+		ipv6HalfHigh bool
+	)
+	for _, peer := range peers {
+		for _, allowedIP := range peer.AllowedIPs {
+			if !allowedIP.IsValid() {
+				continue
+			}
+			addr := allowedIP.Addr().Unmap()
+			bits := allowedIP.Bits()
+			if bits == 0 {
+				// 0.0.0.0/0 or ::/0
+				return true
+			}
+			switch {
+			case addr == netip.MustParseAddr("0.0.0.0") && bits == 1:
+				ipv4HalfLow = true
+			case addr == netip.MustParseAddr("128.0.0.0") && bits == 1:
+				ipv4HalfHigh = true
+			case addr == netip.IPv6Unspecified() && bits == 1:
+				ipv6HalfLow = true
+			case addr == netip.MustParseAddr("8000::") && bits == 1:
+				ipv6HalfHigh = true
+			}
+		}
+	}
+	return (ipv4HalfLow && ipv4HalfHigh) || (ipv6HalfLow && ipv6HalfHigh)
+}
+
 // restrictedWireGuardCIDRs returns the union of peer AllowedIPs across all
 // wireguard endpoints, or nil when any peer allows the full range (a /0
-// prefix). A restricted set indicates split-tunnel intent: only these CIDRs
-// should enter the tunnel.
+// prefix, or both /1 halves of a family). A restricted set indicates
+// split-tunnel intent: only these CIDRs should enter the tunnel.
 func restrictedWireGuardCIDRs(endpoints []option.Endpoint) []string {
 	var cidrs []string
 	for _, ep := range endpoints {
@@ -445,12 +483,12 @@ func restrictedWireGuardCIDRs(endpoints []option.Endpoint) []string {
 		default:
 			continue
 		}
+		if wireGuardPeerAllowsFullRange(wgOptions.Peers) {
+			// full-range present, not a split tunnel
+			return nil
+		}
 		for _, peer := range wgOptions.Peers {
 			for _, allowedIP := range peer.AllowedIPs {
-				if allowedIP.Bits() == 0 {
-					// full-range prefix present, not a split tunnel
-					return nil
-				}
 				cidrs = append(cidrs, allowedIP.String())
 			}
 		}
