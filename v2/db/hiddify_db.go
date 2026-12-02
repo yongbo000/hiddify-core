@@ -1,50 +1,44 @@
 package db
 
 import (
-	"bytes"
-	"encoding/gob"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"os"
+	"path/filepath"
 	"reflect"
-	"time"
-
-	"github.com/syndtr/goleveldb/leveldb/opt"
-	tmdb "github.com/tendermint/tm-db"
+	"sync"
 )
 
-// getDB initializes the database with retry logic. If it fails after 100 attempts, it returns nil.
-func getDB(name string, readOnly bool) (tmdb.DB, error) {
-	// Check if the database file exists; if not, set to readOnly
-	dbPath := "data/" + name + ".db"
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		readOnly = false
-	}
-	const retryAttempts = 100
-	const retryDelay = 50 * time.Millisecond
+// The on-disk representation is a single JSON document per table:
+//
+//	{"version": 1, "items": [ ...items... ]}
+//
+// Writes go to a sibling temporary file which is then renamed over the target.
+// rename(2) is atomic on the same filesystem, so a crash never leaves a
+// half-written table behind. There are deliberately no OS file locks: the old
+// LevelDB-backed implementation opened the database on every call and could
+// block (or trigger 0xdead10cc termination) when the iOS Network Extension and
+// the app contended for the same lock. All access is serialized by an
+// in-process mutex, and every read/modify/write cycle re-reads the file, so
+// multiple Table instances for the same table never clobber each other.
 
-	var db tmdb.DB
-	var err error
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("Recovered from panic: %v", r)
-		}
-	}()
-	for i := 0; i < retryAttempts; i++ {
-		// Set readOnly to true for the first 80 attempts
-		opts := &opt.Options{ReadOnly: readOnly && i < 80}
+const (
+	dataDirectory = "data"
+	tableVersion  = 1
+	tableSuffix   = ".json"
+)
 
-		db, err = tmdb.NewGoLevelDBWithOpts(name, "./data", opts)
-		if err == nil {
-			return db, nil
-		}
-		log.Printf("Failed attempt %d to initialize the database: %v", i, err)
-		time.Sleep(retryDelay)
-	}
-	return nil, err
+// tableMutex serialises all access to the JSON tables in this process.
+var tableMutex sync.Mutex
+
+type tableFile[T any] struct {
+	Version int  `json:"version"`
+	Items   []*T `json:"items"`
 }
 
-// GetTable returns a new Table instance for the generic type T, ensuring the struct has an "Id" field.
+// GetTable returns a new Table instance for the generic type T, ensuring the
+// struct has an "Id" field.
 func GetTable[T any]() *Table[T] {
 	var t T
 	typeName := reflect.TypeOf(t).Name()
@@ -65,35 +59,6 @@ func hasIdField[T any](t T) bool {
 	return val.FieldByName("Id").IsValid()
 }
 
-// getIdBytes converts an ID to its byte representation for storage in the database.
-func getIdBytes(id any) []byte {
-	res, err := SerializeKey(id)
-	if err != nil {
-		return nil
-	}
-	return res
-}
-
-// 	if id == nil {
-// 		return nil
-// 	}
-
-// 	var buf bytes.Buffer
-// 	switch v := id.(type) {
-// 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-// 		if err := binary.Write(&buf, binary.BigEndian, v); err == nil {
-// 			return buf.Bytes()
-// 		}
-// 	case string:
-// 		return []byte(v)
-// 	case []byte:
-// 		return v
-// 	default:
-// 		return []byte(fmt.Sprint(v))
-// 	}
-// 	return nil
-// }
-
 // getId retrieves the "Id" field from the struct T.
 func getId[T any](t T) any {
 	val := reflect.Indirect(reflect.ValueOf(t))
@@ -109,111 +74,211 @@ func getId[T any](t T) any {
 	return nil
 }
 
-// Table represents a database table for generic type T.
+// normalizeId converts an id value to its canonical string form. It matches the
+// identity used by getId so that Get/Delete accept the same values that were
+// stored on the item.
+func normalizeId(id any) (string, error) {
+	if id == nil {
+		return "", errors.New("nil id")
+	}
+	val := reflect.Indirect(reflect.ValueOf(id))
+	if !val.IsValid() {
+		return "", errors.New("invalid id")
+	}
+	switch val.Kind() {
+	case reflect.String:
+		return val.String(), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return fmt.Sprint(val.Int()), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return fmt.Sprint(val.Uint()), nil
+	case reflect.Slice:
+		if val.Type().Elem().Kind() == reflect.Uint8 {
+			return string(val.Bytes()), nil
+		}
+	}
+	return fmt.Sprint(id), nil
+}
+
+// Table represents a JSON file backed table for generic type T.
 type Table[T any] struct {
 	name string
 }
 
-// All retrieves all entries from the database and unmarshals them into a slice of T.
-func (tbl *Table[T]) All() ([]*T, error) {
-	db, err := getDB(tbl.name, true)
-	if db == nil {
-		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
+func (tbl *Table[T]) path() string {
+	return filepath.Join(dataDirectory, tbl.name+tableSuffix)
+}
 
-	var items []*T
-	iter, err := db.Iterator(nil, nil)
+// load reads the table from disk. A missing file yields an empty table.
+func (tbl *Table[T]) load() (*tableFile[T], error) {
+	content, err := os.ReadFile(tbl.path())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &tableFile[T]{Version: tableVersion}, nil
+		}
+		return nil, fmt.Errorf("failed to read table %s: %w", tbl.name, err)
+	}
+	if len(content) == 0 {
+		return &tableFile[T]{Version: tableVersion}, nil
+	}
+	var file tableFile[T]
+	if err := json.Unmarshal(content, &file); err != nil {
+		return nil, fmt.Errorf("failed to decode table %s: %w", tbl.name, err)
+	}
+	return &file, nil
+}
+
+// save atomically writes the table to disk via a temporary file + rename.
+func (tbl *Table[T]) save(file *tableFile[T]) error {
+	if err := os.MkdirAll(dataDirectory, 0o755); err != nil {
+		return fmt.Errorf("failed to create data directory: %w", err)
+	}
+	file.Version = tableVersion
+	content, err := json.Marshal(file)
+	if err != nil {
+		return fmt.Errorf("failed to encode table %s: %w", tbl.name, err)
+	}
+	tmp, err := os.CreateTemp(dataDirectory, tbl.name+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file for table %s: %w", tbl.name, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if _, err = tmp.Write(content); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to write table %s: %w", tbl.name, err)
+	}
+	if err = tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to sync table %s: %w", tbl.name, err)
+	}
+	if err = tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("failed to close temp file for table %s: %w", tbl.name, err)
+	}
+	if err = os.Rename(tmpName, tbl.path()); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("failed to replace table %s: %w", tbl.name, err)
+	}
+	return nil
+}
+
+// All retrieves all entries from the table.
+func (tbl *Table[T]) All() ([]*T, error) {
+	tableMutex.Lock()
+	defer tableMutex.Unlock()
+
+	file, err := tbl.load()
 	if err != nil {
 		return nil, err
 	}
-	defer iter.Close()
-
-	for ; iter.Valid(); iter.Next() {
-
-		item, err := Deserialize[T](iter.Value())
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
+	items := make([]*T, 0, len(file.Items))
+	items = append(items, file.Items...)
 	return items, nil
-}
-
-func Serialize(data any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	err := enc.Encode(data)
-	return buf.Bytes(), err
-
-	// return json.Marshal(data)
-}
-
-func SerializeKey(data any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	err := enc.Encode(data)
-	return buf.Bytes(), err
-}
-
-func Deserialize[T any](data []byte) (*T, error) {
-	var obj T
-	buf := bytes.NewBuffer(data)
-	dec := gob.NewDecoder(buf)
-	err := dec.Decode(&obj)
-	return &obj, err
-
-	// return &obj, json.Unmarshal(data, &obj)
-}
-
-// UpdateInsert inserts or updates multiple items in the database.
-func (tbl *Table[T]) UpdateInsert(items ...*T) error {
-	db, err := getDB(tbl.name, false)
-	if db == nil {
-		return fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
-
-	for _, item := range items {
-		// b, err := json.Marshal(item)
-		b, err := Serialize(item)
-		if err != nil {
-			return err
-		}
-		if err := db.Set(getIdBytes(getId(item)), b); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Delete removes entries by their IDs.
-func (tbl *Table[T]) Delete(ids ...any) error {
-	db, err := getDB(tbl.name, false)
-	if db == nil {
-		return fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
-
-	for _, id := range ids {
-		if err := db.Delete(getIdBytes(id)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Get retrieves a single item by its ID.
 func (tbl *Table[T]) Get(id any) (*T, error) {
-	db, err := getDB(tbl.name, true)
-	if db == nil {
-		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
+	tableMutex.Lock()
+	defer tableMutex.Unlock()
 
-	b, err := db.Get(getIdBytes(id))
+	key, err := normalizeId(id)
 	if err != nil {
 		return nil, err
 	}
-	return Deserialize[T](b)
+	file, err := tbl.load()
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range file.Items {
+		if item == nil {
+			continue
+		}
+		itemKey, err := normalizeId(getId(*item))
+		if err != nil {
+			continue
+		}
+		if itemKey == key {
+			return item, nil
+		}
+	}
+	return nil, fmt.Errorf("item %q not found in table %s", key, tbl.name)
+}
+
+// UpdateInsert inserts or updates multiple items in the table.
+func (tbl *Table[T]) UpdateInsert(items ...*T) error {
+	tableMutex.Lock()
+	defer tableMutex.Unlock()
+
+	file, err := tbl.load()
+	if err != nil {
+		return err
+	}
+	index := make(map[string]int, len(file.Items))
+	for i, item := range file.Items {
+		if item == nil {
+			continue
+		}
+		if key, err := normalizeId(getId(*item)); err == nil {
+			index[key] = i
+		}
+	}
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		key, err := normalizeId(getId(*item))
+		if err != nil {
+			return fmt.Errorf("item in table %s has an invalid Id: %w", tbl.name, err)
+		}
+		if pos, ok := index[key]; ok {
+			file.Items[pos] = item
+		} else {
+			index[key] = len(file.Items)
+			file.Items = append(file.Items, item)
+		}
+	}
+	return tbl.save(file)
+}
+
+// Delete removes entries by their IDs.
+func (tbl *Table[T]) Delete(ids ...any) error {
+	tableMutex.Lock()
+	defer tableMutex.Unlock()
+
+	file, err := tbl.load()
+	if err != nil {
+		return err
+	}
+	if len(file.Items) == 0 {
+		return nil
+	}
+	remove := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		key, err := normalizeId(id)
+		if err != nil {
+			return err
+		}
+		remove[key] = struct{}{}
+	}
+	remaining := make([]*T, 0, len(file.Items))
+	for _, item := range file.Items {
+		if item == nil {
+			continue
+		}
+		key, err := normalizeId(getId(*item))
+		if err != nil {
+			remaining = append(remaining, item)
+			continue
+		}
+		if _, shouldRemove := remove[key]; shouldRemove {
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	file.Items = remaining
+	return tbl.save(file)
 }

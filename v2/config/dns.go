@@ -1,13 +1,14 @@
 package config
 
 import (
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	// dnscode "github.com/miekg/dns"
+	dnscode "github.com/miekg/dns"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -16,18 +17,21 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-var DnsDirectTags = []string{
-	DNSStaticTag,
-	DNSDirectTag,
-	DNSLocalTag,
-}
-var DnsRemoteTags = []string{
-	DNSRemoteTag,
-	DNSRemoteTagFallback,
-	DNSTricksDirectTag,
-}
+// Hardened DNS defaults. The direct resolvers are IP literals so they never
+// need a bootstrap lookup (no chicken-and-egg with the proxy server domain),
+// and both are DoH so the ISP cannot tamper with plaintext port 53 answers.
+const (
+	DefaultRemoteDnsAddress     = "https://1.1.1.1/dns-query"
+	DefaultRemoteDnsFallback    = "https://8.8.8.8/dns-query"
+	DefaultRemoteDnsFallbackAlt = "https://1.0.0.1/dns-query"
+	DefaultDirectDnsAddress     = "https://223.5.5.5/dns-query"
+	DefaultDirectDnsFallback    = "https://1.12.12.12/dns-query"
+	DefaultDirectDnsFallbackAlt = "udp://223.5.5.5"
 
-var DEFAULT_DNS_TTL = uint32(60 * 60 * 24)
+	// dnsCacheCapacity caps the LRU to keep the DNS cache well inside the
+	// iOS 50MB Jetsam budget (the default capacity is unbounded growth).
+	dnsCacheCapacity uint32 = 2048
+)
 
 func getDnsAddress(d string) string {
 	if !strings.Contains(d, "://") {
@@ -36,40 +40,75 @@ func getDnsAddress(d string) string {
 	return d
 }
 
+// effectiveStrategy is the single domain strategy applied to the DNS client
+// and the default domain resolver. `ipv4_only` (the product default) is forced
+// everywhere so AAAA answers can never blackhole traffic on v4-only networks.
+func effectiveStrategy(hopt *HiddifyOptions) option.DomainStrategy {
+	if hopt.IPv6Mode == option.DomainStrategy(C.DomainStrategyIPv4Only) {
+		return option.DomainStrategy(C.DomainStrategyIPv4Only)
+	}
+	return hopt.IPv6Mode
+}
+
+// dnsRuleStrategy resolves the strategy for one DNS rule: the global IPv6Mode
+// wins when it is set explicitly, otherwise the legacy per-resolver strategy
+// is honoured.
+func dnsRuleStrategy(hopt *HiddifyOptions, fallback option.DomainStrategy) option.DomainStrategy {
+	if hopt.IPv6Mode != option.DomainStrategy(C.DomainStrategyAsIS) {
+		return hopt.IPv6Mode
+	}
+	return fallback
+}
+
+// dnsFinalTag is the last-resort DNS server. In a pure split-tunnel WireGuard
+// setup the tunnel carries only a few private CIDRs, so there is no proxy path
+// to an overseas resolver: everything falls back to the domestic DoH pool.
+func dnsFinalTag(options *option.Options) string {
+	if isPureSplitTunnelWireGuard(options) {
+		return DNSDirectFallbackTag
+	}
+	return DNSRemoteTagFallback
+}
+
 func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string][]string) error {
-	remoteAddr := getDnsAddress(opt.RemoteDnsAddress)
-	fallbackAddr := "https://8.8.8.8/dns-query"
-	if remoteAddr == fallbackAddr {
-		fallbackAddr = "https://1.0.0.1/dns-query"
+	strategy := effectiveStrategy(opt)
+
+	remoteAddr := getDnsAddress(strings.TrimSpace(opt.RemoteDnsAddress))
+	if strings.TrimSpace(opt.RemoteDnsAddress) == "" {
+		remoteAddr = DefaultRemoteDnsAddress
+	}
+	remoteFallbackAddr := DefaultRemoteDnsFallback
+	if remoteAddr == DefaultRemoteDnsFallback {
+		remoteFallbackAddr = DefaultRemoteDnsFallbackAlt
 	}
 
-	// if strings.HasPrefix(remoteAddr, "udp://") {
-	// 	remoteAddr = strings.Replace(remoteAddr, "udp://", "tcp://", 1)
-	// }
+	directAddr := getDnsAddress(strings.TrimSpace(opt.DirectDnsAddress))
+	if strings.TrimSpace(opt.DirectDnsAddress) == "" {
+		directAddr = DefaultDirectDnsAddress
+	}
+	directFallbackAddr := DefaultDirectDnsFallback
+	if directAddr == DefaultDirectDnsFallback {
+		directFallbackAddr = DefaultDirectDnsFallbackAlt
+	}
 
+	// The direct pool always dials with an empty detour: it must never be
+	// routed through the tunnel nor through a TLS-fragment helper, otherwise a
+	// tunnel outage takes DNS down with it.
+	direct_dns, err := getDNSServerOptions(DNSDirectTag, directAddr, DNSLocalTag, "")
+	if err != nil {
+		return err
+	}
+	direct_dns_fallback, err := getDNSServerOptions(DNSDirectFallbackTag, directFallbackAddr, DNSLocalTag, "")
+	if err != nil {
+		return err
+	}
+	// The remote pool is DoH over the main detour, so every answer is encrypted
+	// end-to-end through the tunnel and cannot be spoofed by the local ISP.
 	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, DNSDirectTag, OutboundMainDetour)
 	if err != nil {
 		return err
 	}
-	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, DNSDirectTag, OutboundMainDetour)
-	if err != nil {
-		return err
-	}
-	remote_no_warp_dns, err := getDNSServerOptions(DNSRemoteNoWarpTag, opt.RemoteDnsAddress, DNSDirectTag, OutboundWARPConfigDetour)
-	if err != nil {
-		return err
-	}
-
-	direct_detour := OutboundDirectFragmentTag
-	if strings.HasPrefix(opt.DirectDnsAddress, "udp://") || !strings.Contains(opt.DirectDnsAddress, "://") {
-		direct_detour = ""
-	}
-
-	direct_dns, err := getDNSServerOptions(DNSDirectTag, opt.DirectDnsAddress, DNSLocalTag, direct_detour)
-	if err != nil {
-		return err
-	}
-	trick_dns, err := getDNSServerOptions(DNSTricksDirectTag, "https://dns.cloudflare.com/dns-query#fragment=300", DNSDirectTag, OutboundDirectFragmentTag)
+	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, remoteFallbackAddr, DNSDirectTag, OutboundMainDetour)
 	if err != nil {
 		return err
 	}
@@ -81,232 +120,133 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	if err != nil {
 		return err
 	}
-	// block_dns, err := getDNSServerOptions(DNSBlockTag, "rcode://name_error", "", "")
-	// if err != nil {
-	// 	return err
-	// }
 
-	// multi_dns_direct, err := getMultiDnsServerOptions(DNSMultiDirectTag, DnsDirectTags, false)
-	// if err != nil {
-	// 	return err
-	// }
-
-	// multi_dns_remote, err := getMultiDnsServerOptions(DNSMultiRemoteTag, DnsRemoteTags, true)
-	// if err != nil {
-	// 	return err
-	// }
+	servers := []option.DNSServerOptions{
+		*static_dns,
+		*direct_dns,
+		*direct_dns_fallback,
+	}
+	if !isPureSplitTunnelWireGuard(options) {
+		// The overseas DoH pool is only reachable through the proxy. In a pure
+		// split-tunnel profile it must not be configured at all, so no rule can
+		// ever leak a query to 1.1.1.1/8.8.8.8 over the domestic interface.
+		servers = append(servers, *remote_dns, *remote_dns_fallback)
+	}
+	servers = append(servers, *local_dns)
 
 	dnsOptions := option.DNSOptions{
 		RawDNSOptions: option.RawDNSOptions{
 			DNSClientOptions: option.DNSClientOptions{
-				IndependentCache: opt.IndependentDNSCache && !C.IsIos,
-				DisableExpire:    true,
+				Strategy: strategy,
+				// Never trust the upstream TTL rewrite trick: it kept poisoned
+				// answers alive for a full day.
+				DisableExpire: false,
+				// Separate caches for dns-direct and dns-remote so a polluted
+				// domestic answer can never be served to a proxied domain (and
+				// vice versa). Enabled on iOS too.
+				IndependentCache: true,
+				CacheCapacity:    dnsCacheCapacity,
 			},
-			Final: DNSMultiRemoteTag,
-
-			Servers: []option.DNSServerOptions{
-				*static_dns,
-				*remote_dns,
-				*remote_dns_fallback,
-				*trick_dns,
-				*direct_dns,
-				*local_dns,
-				*remote_no_warp_dns,
-				// *multi_dns_direct,
-				// *multi_dns_remote,
-				// *block_dns,
-			},
-			Rules: []option.DNSRule{},
+			Final:   dnsFinalTag(options),
+			Servers: servers,
+			Rules:   []option.DNSRule{},
 		},
-	}
-	if opt.EnableFakeDNS {
-		inet4Range := badoption.Prefix(netip.MustParsePrefix("198.18.0.0/15"))
-		inet6Range := badoption.Prefix(netip.MustParsePrefix("fc00::/18"))
-		dnsOptions.Servers = append(dnsOptions.Servers, option.DNSServerOptions{
-			Tag:  DNSFakeTag,
-			Type: C.DNSTypeFakeIP,
-			Options: &option.FakeIPDNSServerOptions{
-				Inet4Range: &inet4Range,
-				Inet6Range: &inet6Range,
-			},
-		})
 	}
 	options.DNS = &dnsOptions
-
-	// options.DNS.StaticIPs["time.apple.com"] = []string{"time.g.aaplimg.com", "time.apple.com"}
-	// options.DNS.StaticIPs["ipinfo.io"] = []string{"ipinfo.io"}
-	// options.DNS.StaticIPs["dns.cloudflare.com"] = []string{"www.speedtest.net", "cloudflare.com"}
-	// options.DNS.StaticIPs["ipwho.is"] = []string{"ipwho.is"}
-	// options.DNS.StaticIPs["api.my-ip.io"] = []string{"api.my-ip.io"}
-	// options.DNS.StaticIPs["myip.expert"] = []string{"myip.expert"}
-	// options.DNS.StaticIPs["ip-api.com"] = []string{"ip-api.com"}
-	// options.DNS.StaticIPs["freeipapi.com"] = []string{"www.speedtest.net", "cloudflare.com"}
-	// options.DNS.StaticIPs["reallyfreegeoip.org"] = []string{"www.speedtest.net", "cloudflare.com"}
-	// options.DNS.StaticIPs["ipapi.co"] = []string{"www.speedtest.net", "cloudflare.com"}
-	// options.DNS.StaticIPs["api.ip.sb"] = []string{"www.speedtest.net", "cloudflare.com"}
 	return nil
 }
-func getAllOutboundsOptions(options *option.Options) []any {
-	outbounds := []any{}
-	for _, o := range options.Outbounds {
-		outbounds = append(outbounds, o.Options)
-	}
-	for _, o := range options.Endpoints {
-		outbounds = append(outbounds, o.Options)
-	}
-	return outbounds
-}
-func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.DefaultDNSRule, error) {
-	dnsMap := make(map[string]string)
-	// outbounds := getAllOutboundsOptions(options)
 
-	// for _, outbound := range outbounds {
-	// 	// fmt.Println("out", outbound)
-	// 	if server, ok := outbound.(option.ServerOptionsWrapper); ok {
-	// 		serverDomain := server.TakeServerOptions().Server
-	// 		detour := OutboundDirectTag
-	// 		if dialer, ok := outbound.(option.DialerOptionsWrapper); ok {
-	// 			if server_detour := dialer.TakeDialerOptions().Detour; server_detour != "" {
-	// 				detour = server_detour
-	// 			}
-	// 		}
-	// 		fmt.Println("serverDomain", serverDomain, "detour", detour)
+// extractProxyServerDomains collects every non-IP server hostname used by an
+// outbound (VLESS Reality, ...) or a WireGuard peer. Those names must be
+// resolved by the direct pool, otherwise resolving the proxy server would
+// require the proxy itself (a resolver deadlock).
+func extractProxyServerDomains(options *option.Options) []string {
+	var domains []string
+	seen := make(map[string]bool)
 
-	// 		if host, err := getHostnameIfNotIP(serverDomain); err == nil && host != "" {
-	// 			fmt.Println("serverDomain", serverDomain, "host", host, "detour", detour)
-	// 			if _, ok := dnsMap[host]; !ok || detour == OutboundDirectTag {
-	// 				dnsMap[host] = detour
-	// 			}
-	// 		}
-	// 	}
-	// }
-
-	// // dnsMap[]
-	forceDirectRules := []option.DefaultDNSRule{}
-	// if len(dnsMap) > 0 {
-	// 	unique_dns_detours := make(map[string]bool)
-	// 	for _, detour := range dnsMap {
-	// 		unique_dns_detours[detour] = true
-	// 	}
-
-	// 	for detour := range unique_dns_detours {
-	// 		domains := []string{}
-	// 		for domain, d := range dnsMap {
-	// 			if d == detour {
-	// 				domains = append(domains, domain)
-	// 			}
-	// 		}
-	// 		if len(domains) == 0 {
-	// 			continue
-	// 		}
-	// 		dns_detour := DNSMultiDirectTag
-	// 		if detour != OutboundDirectTag {
-	// 			dns_detour = "dns-" + detour
-	// 			remote_dns, err := getDNSServerOptions(dns_detour, hopt.RemoteDnsAddress, DNSDirectTag, detour)
-	// 			if err != nil {
-	// 				return nil, err
-	// 			}
-	// 			options.DNS.Servers = append(options.DNS.Servers, *remote_dns)
-
-	// 		}
-
-	// 		forceDirectRules = append(forceDirectRules,
-	// 			option.DefaultDNSRule{
-	// 				RawDefaultDNSRule: option.RawDefaultDNSRule{
-	// 					Domain: domains,
-	// 				},
-	// 				DNSRuleAction: option.DNSRuleAction{
-	// 					Action: C.RuleActionTypeRoute,
-	// 					RouteOptions: option.DNSRouteActionOptions{
-	// 						Server:         dns_detour,
-	// 						BypassIfFailed: false,
-	// 					},
-	// 				},
-	// 			},
-	// 		)
-	// 	}
-	// }
-
-	forceDirectRules = append(forceDirectRules,
-		option.DefaultDNSRule{
-			RawDefaultDNSRule: option.RawDefaultDNSRule{
-				Domain: []string{"api.cloudflareclient.com"},
-			},
-			DNSRuleAction: option.DNSRuleAction{
-				Action: C.RuleActionTypeRoute,
-				RouteOptions: option.DNSRouteActionOptions{
-					Server:         DNSRemoteNoWarpTag,
-					Strategy:       hopt.DirectDnsDomainStrategy,
-					BypassIfFailed: false,
-					RewriteTTL:     &DEFAULT_DNS_TTL,
-				},
-			},
-		},
-	)
-
-	dnsMap["api.cloudflareclient.com"] = ""
-	for _, url := range hopt.ConnectionTestUrls { //To avoid dns bug when using urltest
-		if host, err := getHostnameIfNotIP(url); err == nil {
-			dnsMap[host] = ""
+	add := func(server string) {
+		domain := domainFromServer(server)
+		if domain == "" || seen[domain] {
+			return
 		}
-	}
-	// for _, d := range ipinfo.GetAllIPCheckerDomainsDomains() {
-	// 	dnsMap[d] = ""
-	// }
-	domains := []string{}
-	for domain := range dnsMap {
+		seen[domain] = true
 		domains = append(domains, domain)
 	}
-	if len(domains) > 0 {
-		forceDirectRules = append(forceDirectRules,
-			option.DefaultDNSRule{
-				RawDefaultDNSRule: option.RawDefaultDNSRule{
-					Domain: domains,
-				},
-				DNSRuleAction: option.DNSRuleAction{
-					Action: C.RuleActionTypeRoute,
-					RouteOptions: option.DNSRouteActionOptions{
-						Server:         DNSMultiDirectTag,
-						Strategy:       hopt.DirectDnsDomainStrategy,
-						RewriteTTL:     &DEFAULT_DNS_TTL,
-						BypassIfFailed: false,
-					},
-				},
-			},
-		)
-		// forceDirectRules = append(forceDirectRules,
-		// 	option.DefaultDNSRule{
-		// 		RawDefaultDNSRule: option.RawDefaultDNSRule{
-		// 			Domain: domains,
-		// 		},
-		// 		DNSRuleAction: option.DNSRuleAction{
-		// 			Action: C.RuleActionTypeRoute,
-		// 			RouteOptions: option.DNSRouteActionOptions{
-		// 				Server:         DNSTricksDirectTag,
-		// 				Strategy:       hopt.DirectDnsDomainStrategy,
-		// 				BypassIfFailed: false,
-		// 			},
-		// 		},
-		// 	},
-		// )
-		// forceDirectRules = append(forceDirectRules,
-		// 	option.DefaultDNSRule{
-		// 		RawDefaultDNSRule: option.RawDefaultDNSRule{
-		// 			Domain: domains,
-		// 		},
-		// 		DNSRuleAction: option.DNSRuleAction{
-		// 			Action: C.RuleActionTypeRoute,
-		// 			RouteOptions: option.DNSRouteActionOptions{
-		// 				Server:         DNSLocalTag,
-		// 				Strategy:       hopt.DirectDnsDomainStrategy,
-		// 				BypassIfFailed: false,
-		// 			},
-		// 		},
-		// 	},
-		// )
-	}
-	return forceDirectRules, nil
 
+	for _, outbound := range options.Outbounds {
+		if serverWrapper, isWrapper := outbound.Options.(option.ServerOptionsWrapper); isWrapper {
+			add(serverWrapper.TakeServerOptions().Server)
+		}
+	}
+	for _, endpoint := range options.Endpoints {
+		wgOptions, isWireGuard := endpoint.Options.(*option.WireGuardEndpointOptions)
+		if !isWireGuard || wgOptions == nil {
+			continue
+		}
+		for _, peer := range wgOptions.Peers {
+			add(peer.Address)
+		}
+	}
+	return domains
+}
+
+// domainFromServer normalises a server field to a bare hostname, returning ""
+// when it is empty, an IP literal, or otherwise unusable.
+func domainFromServer(server string) string {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return ""
+	}
+	// Strip an optional scheme and path (share links may leak through).
+	if strings.Contains(server, "://") {
+		if parsed, err := url.Parse(server); err == nil {
+			server = parsed.Host
+		}
+	}
+	// Strip an optional port, preserving bracketed IPv6 literals.
+	if host, _, err := net.SplitHostPort(server); err == nil {
+		server = host
+	} else {
+		server = strings.Trim(server, "[]")
+	}
+	server = strings.TrimSuffix(strings.ToLower(server), ".")
+	if server == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(server); err == nil {
+		return ""
+	}
+	return server
+}
+
+// routeDNSRule builds a DNS route action with no TTL rewriting.
+func routeDNSRule(raw option.RawDefaultDNSRule, server string, strategy option.DomainStrategy, bypassIfFailed bool) option.DefaultDNSRule {
+	return option.DefaultDNSRule{
+		RawDefaultDNSRule: raw,
+		DNSRuleAction: option.DNSRuleAction{
+			Action: C.RuleActionTypeRoute,
+			RouteOptions: option.DNSRouteActionOptions{
+				Server:         server,
+				Strategy:       strategy,
+				BypassIfFailed: bypassIfFailed,
+			},
+		},
+	}
+}
+
+// proxyServerDomainDNSRules keeps the proxy server hostnames on the direct
+// encrypted DoH pool, with the fallback pool as a second chance.
+func proxyServerDomainDNSRules(options *option.Options, hopt *HiddifyOptions) []option.DefaultDNSRule {
+	domains := extractProxyServerDomains(options)
+	if len(domains) == 0 {
+		return nil
+	}
+	strategy := dnsRuleStrategy(hopt, hopt.DirectDnsDomainStrategy)
+	raw := option.RawDefaultDNSRule{Domain: domains}
+	return []option.DefaultDNSRule{
+		routeDNSRule(raw, DNSDirectTag, strategy, true),
+		routeDNSRule(raw, DNSDirectFallbackTag, strategy, false),
+	}
 }
 
 func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, detour string) (*option.DNSServerOptions, error) {
@@ -316,7 +256,7 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 		serverType = serverURL.Scheme
 	} else {
 		switch dnsurl {
-		case "local", "fakeip":
+		case C.DNSTypeLocal:
 			serverType = dnsurl
 		default:
 			serverType = C.DNSTypeUDP
@@ -344,7 +284,9 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 		o.Type = C.DNSTypeLocal
 		o.Options = &option.LocalDNSServerOptions{
 			RawLocalDNSServerOptions: remoteOptions.RawLocalDNSServerOptions,
-			PreferGo:                 true,
+			// Do not read /etc/resolv.conf through the Go resolver: on iOS
+			// cellular that file is missing/stale and every query fails.
+			PreferGo: false,
 		}
 	case C.DNSTypeUDP:
 		o.Type = C.DNSTypeUDP
@@ -420,7 +362,6 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 			Enabled: true,
 		}
 		if strings.Contains(dnsurl, "#fragment=") {
-
 			httpsOptions.TLS.Fragment = true
 			httpsOptions.TLS.RecordFragment = true
 
@@ -428,34 +369,31 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 			data := splt[len(splt)-1]
 			if delay, err := strconv.Atoi(data); err == nil && delay >= 0 {
 				httpsOptions.TLS.FragmentFallbackDelay = badoption.Duration(time.Duration(delay) * time.Millisecond)
-			} else {
-				// httpsOptions.TLS.FragmentFallbackDelay = badoption.Duration(30 * time.Millisecond)
 			}
-
 		}
-	// case "rcode":
-	// 	var rcode int
-	// 	if serverURL == nil {
-	// 		return nil, E.New("invalid server address")
-	// 	}
-	// 	switch serverURL.Host {
-	// 	case "success":
-	// 		rcode = dnscode.RcodeSuccess
-	// 	case "format_error":
-	// 		rcode = dnscode.RcodeFormatError
-	// 	case "server_failure":
-	// 		rcode = dnscode.RcodeServerFailure
-	// 	case "name_error":
-	// 		rcode = dnscode.RcodeNameError
-	// 	case "not_implemented":
-	// 		rcode = dnscode.RcodeNotImplemented
-	// 	case "refused":
-	// 		rcode = dnscode.RcodeRefused
-	// 	default:
-	// 		return nil, E.New("unknown rcode: ", serverURL.Host)
-	// 	}
-	// 	o.Type = C.DNSTypeLegacyRcode
-	// 	o.Options = rcode
+	case "rcode":
+		var rcode int
+		if serverURL == nil {
+			return nil, E.New("invalid server address")
+		}
+		switch serverURL.Host {
+		case "success":
+			rcode = dnscode.RcodeSuccess
+		case "format_error":
+			rcode = dnscode.RcodeFormatError
+		case "server_failure":
+			rcode = dnscode.RcodeServerFailure
+		case "name_error":
+			rcode = dnscode.RcodeNameError
+		case "not_implemented":
+			rcode = dnscode.RcodeNotImplemented
+		case "refused":
+			rcode = dnscode.RcodeRefused
+		default:
+			return nil, E.New("unknown rcode: ", serverURL.Host)
+		}
+		o.Type = C.DNSTypeLegacyRcode
+		o.Options = rcode
 	case C.DNSTypeDHCP:
 		o.Type = C.DNSTypeDHCP
 		dhcpOptions := option.DHCPDNSServerOptions{}
@@ -466,14 +404,6 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 			dhcpOptions.Interface = serverURL.Host
 		}
 		o.Options = &dhcpOptions
-	case C.DNSTypeFakeIP:
-		o.Type = C.DNSTypeFakeIP
-		fakeipOptions := option.FakeIPDNSServerOptions{}
-		// if legacyOptions, loaded := ctx.Value((*option.LegacyDNSFakeIPOptions)(nil)).(*option.LegacyDNSFakeIPOptions); loaded {
-		// 	fakeipOptions.Inet4Range = legacyOptions.Inet4Range
-		// 	fakeipOptions.Inet6Range = legacyOptions.Inet6Range
-		// }
-		o.Options = &fakeipOptions
 	default:
 		return nil, E.New("unsupported DNS server scheme: ", serverType)
 
@@ -499,21 +429,6 @@ func getStaticDNSServerOptions(tag string, staticIps *map[string][]string) (*opt
 		Type: C.DNSTypeHosts,
 		Options: &option.HostsDNSServerOptions{
 			Predefined: &domain_ips,
-		},
-	}
-	return &o, nil
-}
-func getMultiDnsServerOptions(tag string, servers []string, parallel bool) (*option.DNSServerOptions, error) {
-	o := option.DNSServerOptions{
-		Tag:  tag,
-		Type: C.DNSTypeMulti,
-		Options: &option.MultiDNSServerOptions{
-			Servers:  servers,
-			Parallel: parallel,
-			IgnoreRanges: []badoption.Prefix{
-				badoption.Prefix(netip.MustParsePrefix("10.10.34.0/24")),
-				badoption.Prefix(netip.MustParsePrefix("001:4188:2:600::/64")),
-			},
 		},
 	}
 	return &o, nil

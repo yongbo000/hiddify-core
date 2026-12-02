@@ -4,12 +4,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hiddify/hiddify-core/v2/config"
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/monitoring"
 	G "github.com/sagernet/sing-box/protocol/group"
-	"github.com/sagernet/sing-box/protocol/group/balancer"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
 	"google.golang.org/grpc"
@@ -38,23 +36,14 @@ func (h *HiddifyInstance) GetProxyInfo(url_test_history *adapter.URLTestHistory,
 	if tag := monitoring.RealTag(detour); tag != "" {
 		dtag := TrimTagName(tag)
 		out.GroupSelectedTagDisplay = &dtag
-		if balancer, ok := detour.(*balancer.Balancer); ok {
-			if stg := balancer.Strategy(); stg != "lowest-delay" {
-				out.GroupSelectedTagDisplay = &stg
-			}
-		}
 	}
 	// realTag = adapter.OutboundTag(detour)
 
 	// realTag = out.Tag
 
 	// url_test_history := historyStorage.LoadURLTestHistory(realTag)
-	if trafficManager := h.TrafficManager(); trafficManager != nil {
-		up, down := trafficManager.OutboundUsage(out.Tag)
-		out.Upload = up
-		out.Download = down
-
-	}
+	// Per-outbound traffic accounting was provided by the Clash API traffic
+	// manager, which is not part of this build. Values stay at zero.
 	if url_test_history != nil {
 		out.UrlTestTime = timestamppb.New(url_test_history.Time)
 		out.UrlTestDelay = int32(url_test_history.Delay)
@@ -76,9 +65,7 @@ func (h *HiddifyInstance) GetProxyInfo(url_test_history *adapter.URLTestHistory,
 		}
 
 	}
-	if deps := detour.Dependencies(); len(deps) == 1 {
-		out.Detour = deps[0]
-	}
+
 	return out
 }
 
@@ -98,15 +85,6 @@ func (h *HiddifyInstance) GetAllProxiesInfo(hismap map[string]*adapter.URLTestHi
 	for _, it := range box.Outbound().Outbounds() {
 		his, _ := hismap[it.Tag()]
 		outbounds_converted[it.Tag()] = h.GetProxyInfo(his, it)
-	}
-	for _, it := range outbounds_converted {
-		if it.Detour == "" {
-			continue
-		}
-		if det, ok := outbounds_converted[it.Detour]; ok {
-			it.TagDisplay += " → " + det.TagDisplay
-			it.Type += " → " + det.Type
-		}
 	}
 	for _, it := range box.Outbound().Outbounds() {
 		if group, isGroup := it.(adapter.OutboundGroup); isGroup {
@@ -159,16 +137,6 @@ func (h *HiddifyInstance) GetAllProxiesInfo(hismap map[string]*adapter.URLTestHi
 		}
 
 		groups.Items = append(groups.Items, &group)
-
-		if onlyGroupitems && group.Tag == config.OutboundSelectTag {
-			if warp_info, ok := outbounds_converted[config.WARPConfigTag]; ok {
-				warp_info.TagDisplay = config.WARPConfigTag + " → " + outbounds_converted[group.Selected].TagDisplay
-				group.Selected = warp_info.Tag
-				group.Items = append([]*OutboundInfo{warp_info}, group.Items...)
-			}
-
-		}
-
 	}
 
 	return &groups

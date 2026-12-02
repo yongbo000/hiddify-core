@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	dns "github.com/sagernet/sing-dns"
 )
 
 type HiddifyOptions struct {
@@ -23,12 +23,10 @@ type HiddifyOptions struct {
 	BalancerStrategy        string `json:"balancer-strategy,omitempty" overridable:"true"`
 	// GeoIPPath        string      `json:"geoip-path"`
 	// GeoSitePath      string      `json:"geosite-path"`
-	Rules     []Rule      `json:"rules,omitempty" overridable:"true"`
-	Warp      WarpOptions `json:"warp,omitempty"`
-	Warp2     WarpOptions `json:"warp2,omitempty"`
-	Mux       MuxOptions  `json:"mux,omitempty" overridable:"true"`
-	TLSTricks TLSTricks   `json:"tls-tricks,omitempty"`
-	EnableNTP bool        `json:"enable-ntp,omitempty"`
+	Rules     []Rule     `json:"rules,omitempty" overridable:"true"`
+	Mux       MuxOptions `json:"mux,omitempty" overridable:"true"`
+	TLSTricks TLSTricks  `json:"tls-tricks,omitempty"`
+	EnableNTP bool       `json:"enable-ntp,omitempty"`
 
 	DNSOptions
 	InboundOptions
@@ -42,8 +40,6 @@ type DNSOptions struct {
 	DirectDnsAddress        string                `json:"direct-dns-address,omitempty" overridable:"true"`
 	DirectDnsDomainStrategy option.DomainStrategy `json:"direct-dns-domain-strategy,omitempty" overridable:"true"`
 	IndependentDNSCache     bool                  `json:"independent-dns-cache,omitempty"`
-	EnableFakeDNS           bool                  `json:"enable-fake-dns,omitempty"`
-	// EnableDNSRouting        bool                  `json:"enable-dns-routing,omitempty"`
 }
 
 type InboundOptions struct {
@@ -90,32 +86,17 @@ type MuxOptions struct {
 	Protocol   string `json:"protocol,omitempty" overridable:"true"`
 }
 
-type WarpOptions struct {
-	Id                 string              `json:"id,omitempty"`
-	EnableWarp         bool                `json:"enable,omitempty"`
-	Mode               string              `json:"mode,omitempty"`
-	WireguardConfigStr string              `json:"wireguard-config,omitempty"`
-	WireguardConfig    WarpWireguardConfig `json:"wireguardConfig,omitempty"` // TODO check
-	FakePackets        string              `json:"noise,omitempty"`
-	FakePacketSize     string              `json:"noise-size,omitempty"`
-	FakePacketDelay    string              `json:"noise-delay,omitempty"`
-	FakePacketMode     string              `json:"noise-mode,omitempty"`
-	CleanIP            string              `json:"clean-ip,omitempty"`
-	CleanPort          uint16              `json:"clean-port,omitempty"`
-	Account            WarpAccount
-}
-
 func DefaultHiddifyOptions() *HiddifyOptions {
 	return &HiddifyOptions{
 		EnableNTP: true,
 		DNSOptions: DNSOptions{
-			RemoteDnsAddress:        "1.1.1.1",
-			RemoteDnsDomainStrategy: option.DomainStrategy(dns.DomainStrategyAsIS),
-			DirectDnsAddress:        "1.1.1.1",
-			DirectDnsDomainStrategy: option.DomainStrategy(dns.DomainStrategyAsIS),
-			IndependentDNSCache:     false,
-			EnableFakeDNS:           false,
-			// EnableDNSRouting:        false,
+			// Encrypted, IP-literal DoH endpoints: no bootstrap lookup, and the
+			// ISP cannot read or tamper with the answers on the wire.
+			RemoteDnsAddress:        DefaultRemoteDnsAddress,
+			RemoteDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
+			DirectDnsAddress:        DefaultDirectDnsAddress,
+			DirectDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
+			IndependentDNSCache:     true,
 		},
 		InboundOptions: InboundOptions{
 			EnableTun:      false,
@@ -124,25 +105,27 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 			TProxyPort:     12335,
 			RedirectPort:   12336,
 			DirectPort:     12337,
-			MTU:            9000,
+			MTU:            1400,
 			StrictRoute:    true,
 			TUNStack:       "mixed",
 		},
 		URLTestOptions: URLTestOptions{
-			ConnectionTestUrl: "http://cp.cloudflare.com/",
+			ConnectionTestUrl: "https://cp.cloudflare.com",
 			URLTestInterval:   DurationInSeconds(600),
 			// URLTestIdleTimeout: DurationInSeconds(6000),
 		},
 		RouteOptions: RouteOptions{
-			ResolveDestination:     false,
-			IPv6Mode:               option.DomainStrategy(dns.DomainStrategyAsIS),
-			BypassLAN:              false,
+			ResolveDestination: false,
+			// ipv4_only by default: AAAA answers on a v4-only network are a
+			// blackhole, and installing an IPv6 TUN route breaks DNS on iOS.
+			IPv6Mode:               option.DomainStrategy(C.DomainStrategyIPv4Only),
+			BypassLAN:              true,
 			AllowConnectionFromLAN: false,
 		},
 		LogLevel: "warn",
 		// LogFile:        "/dev/null",
 		LogFile:        "data/box.log",
-		Region:         "other",
+		Region:         "cn",
 		EnableClashApi: true,
 
 		ClashApiPort:   16756,
