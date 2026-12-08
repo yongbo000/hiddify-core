@@ -123,14 +123,19 @@ func (h *HiddifyInstance) GetAllProxiesInfo(hismap map[string]*adapter.URLTestHi
 			if onlyGroupitems && itemTag != selectedTag {
 				continue
 			}
-			pinfo := outbounds_converted[itemTag]
-			pinfo.IsSelected = itemTag == selectedTag
-			if onlyGroupitems && pinfo.GroupSelectedTagDisplay != nil && pinfo.TagDisplay != *pinfo.GroupSelectedTagDisplay {
-				pinfo.TagDisplay = pinfo.TagDisplay + " → " + *pinfo.GroupSelectedTagDisplay
+			baseInfo := outbounds_converted[itemTag]
+			if baseInfo == nil {
+				continue
 			}
-			group.Items = append(group.Items, pinfo)
-			pinfo.IsVisible = !strings.Contains(itemTag, "§hide§")
-
+			// Clone per group item so mutating IsSelected/TagDisplay/IsVisible
+			// in one group never corrupts another group sharing the same outbound.
+			itemInfo := *baseInfo
+			itemInfo.IsSelected = itemTag == selectedTag
+			if onlyGroupitems && itemInfo.GroupSelectedTagDisplay != nil && itemInfo.TagDisplay != *itemInfo.GroupSelectedTagDisplay {
+				itemInfo.TagDisplay = itemInfo.TagDisplay + " → " + *itemInfo.GroupSelectedTagDisplay
+			}
+			itemInfo.IsVisible = !strings.Contains(itemTag, "§hide§")
+			group.Items = append(group.Items, &itemInfo)
 		}
 		if len(group.Items) == 0 {
 			continue
@@ -160,19 +165,24 @@ func (h *HiddifyInstance) AllProxiesInfoStream(stream grpc.ServerStreamingServer
 
 	if ctx, urlTestHistory := h.Context(), h.UrlTestHistory(); ctx != nil && urlTestHistory != nil {
 		monitor := monitoring.Get(ctx)
+		if monitor == nil {
+			return E.New("outbound monitor not found")
+		}
 
-		stream.Send(h.GetAllProxiesInfo(monitor.OutboundsHistory(""), onlyMain))
+		if initial := h.GetAllProxiesInfo(monitor.OutboundsHistory(""), onlyMain); initial != nil {
+			if err := stream.Send(initial); err != nil {
+				return err
+			}
+		}
 
 		urltestch, err := monitor.SubscribeGroup("")
 		if err != nil {
-			Log(LogLevel_ERROR, LogType_CORE, "failed to send outbounds info: ", err)
-			// return err
+			Log(LogLevel_ERROR, LogType_CORE, "failed to subscribe outbounds info: ", err)
+			return err
 		}
 		defer monitor.UnsubscribeGroup("", urltestch)
 
-		// timer2 := time.NewTicker(10 * time.Second)
-		// defer timer2.Stop()
-		debounceWindow := 1000 * time.Millisecond
+		debounceWindow := 150 * time.Millisecond
 		var (
 			timer   *time.Timer
 			timerCh <-chan time.Time
@@ -197,9 +207,11 @@ func (h *HiddifyInstance) AllProxiesInfoStream(stream grpc.ServerStreamingServer
 					timerCh = timer.C
 				}
 			case <-timerCh:
-				if err := stream.Send(h.GetAllProxiesInfo(monitor.OutboundsHistory(""), onlyMain)); err != nil {
-					Log(LogLevel_ERROR, LogType_CORE, "failed to send outbounds info: ", err)
-					// return err
+				info := h.GetAllProxiesInfo(monitor.OutboundsHistory(""), onlyMain)
+				if info != nil {
+					if err := stream.Send(info); err != nil {
+						return err
+					}
 				}
 				if !timer.Stop() {
 					select {

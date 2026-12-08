@@ -73,7 +73,14 @@ func RunInstance(ctx context.Context, hiddifySettings *config.HiddifyOptions, si
 // dialer, err := s.libbox.GetInstance().Router().Dialer(context.Background())
 
 func (s *HiddifyInstance) Close() error {
-	return s.StartedService.CloseService()
+	ss := s.startedService()
+	if ss == nil {
+		return nil
+	}
+	err := ss.CloseService()
+	ss.Dispose()
+	s.setStartedService(nil)
+	return err
 }
 
 func (s *HiddifyInstance) GetContent(url string) (string, error) {

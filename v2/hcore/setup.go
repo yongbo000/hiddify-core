@@ -25,8 +25,10 @@ func (s *CoreService) Setup(ctx context.Context, req *SetupRequest) (*hcommon.Re
 	}
 	err := Setup(req, nil)
 	code := hcommon.ResponseCode_OK
+	msg := ""
 	if err != nil {
 		code = hcommon.ResponseCode_FAILED
+		msg = err.Error()
 	}
-	return &hcommon.Response{Code: code, Message: err.Error()}, err
+	return &hcommon.Response{Code: code, Message: msg}, err
 }

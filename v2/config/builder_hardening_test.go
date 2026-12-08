@@ -411,3 +411,32 @@ func TestRestrictedWireGuardCIDRsFullRangeHalves(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockAdsRouteRejectPrecedesChinaSplitAndUsesDirectDetourInPureSplit(t *testing.T) {
+	hopt := DefaultHiddifyOptions()
+	hopt.EnableTun = false
+	hopt.Region = "cn"
+	hopt.BlockAds = true
+	built := buildTestOptions(t, vlessRealityCNInput, hopt)
+
+	adIdx := routeRuleIndexForRuleSet(built, "geosite-ads")
+	cnIdx := routeRuleIndexForDomainSuffix(built, ".cn")
+	if adIdx < 0 || cnIdx < 0 || adIdx >= cnIdx {
+		t.Fatalf("expected BlockAds route reject (%d) before .cn direct rule (%d)", adIdx, cnIdx)
+	}
+
+	pureBuilt := buildTestOptions(t, splitTunnelWireGuardInput, hopt)
+	for _, rs := range pureBuilt.Route.RuleSet {
+		if rs.Tag == "geosite-ads" && rs.RemoteOptions.DownloadDetour != OutboundDirectTag {
+			t.Fatalf("expected pure split-tunnel BlockAds detour %q, got %q", OutboundDirectTag, rs.RemoteOptions.DownloadDetour)
+		}
+	}
+
+	emptyRegionOpt := DefaultHiddifyOptions()
+	emptyRegionOpt.EnableTun = false
+	emptyRegionOpt.Region = ""
+	emptyRegionBuilt := buildTestOptions(t, vlessRealityCNInput, emptyRegionOpt)
+	if hasRuleSet(emptyRegionBuilt, "geosite-") {
+		t.Fatal("empty region must not enable china split ruleset")
+	}
+}

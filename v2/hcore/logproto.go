@@ -29,23 +29,22 @@ func logLevel(level LogLevel, msg string) {
 		log.Debug(msg)
 	}
 }
+
 func Log(level LogLevel, typ LogType, message ...any) {
-	if level < static.logLevel {
+	if level < static.currentLogLevel() {
 		return
 	}
-	// if static.debug {
-	msg := fmt.Sprintf("H %v %v", typ, fmt.Sprint(message...))
-	logLevel(level, msg)
-	// fmt.Printf("%v %v %v\n", level, typ, fmt.Sprint(message...))
-	// os.Stderr.WriteString(fmt.Sprintf("%v %v %v\n", level, typ, fmt.Sprint(message...)))
-	// }
+	text := fmt.Sprint(message...)
+	logLevel(level, fmt.Sprintf("H %v %s", typ, text))
 
-	static.logObserver.Publish(&LogMessage{
-		Level:   level,
-		Type:    typ,
-		Time:    timestamppb.New(time.Now()),
-		Message: fmt.Sprint(message...),
-	})
+	if static.logObserver.HasSubscribers() {
+		static.logObserver.Publish(&LogMessage{
+			Level:   level,
+			Type:    typ,
+			Time:    timestamppb.New(time.Now()),
+			Message: text,
+		})
+	}
 }
 
 func (s *CoreService) LogListener(req *LogRequest, stream grpc.ServerStreamingServer[LogMessage]) error {
@@ -56,12 +55,16 @@ func (s *CoreService) LogListener(req *LogRequest, stream grpc.ServerStreamingSe
 		select {
 		case <-stream.Context().Done():
 			return nil
-		case info := <-logSub:
+		case info, ok := <-logSub:
+			if !ok {
+				return nil
+			}
 			if info.Level < req.Level {
 				continue
 			}
-			stream.Send(info)
-			// case <-time.After(500 * time.Millisecond):
+			if err := stream.Send(info); err != nil {
+				return err
+			}
 		}
 	}
 }

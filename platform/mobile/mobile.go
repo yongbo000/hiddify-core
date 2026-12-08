@@ -78,3 +78,7 @@ func Pause() {
 func Wake() {
 	hcore.Wake()
 }
+
+func FreeMemory(critical bool) {
+	libbox.FreeMemory(critical)
+}

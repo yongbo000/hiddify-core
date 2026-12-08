@@ -2,6 +2,7 @@ package hcore
 
 import (
 	"context"
+	runtimeDebug "runtime/debug"
 	"time"
 
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
@@ -51,6 +52,7 @@ func Pause() {
 			static.endPauseTimer.Reset(time.Minute)
 		}
 		pauseMu.Unlock()
+		runtimeDebug.FreeOSMemory()
 	}
 }
 

@@ -25,17 +25,20 @@ func Restart(ctx context.Context, in *StartRequest) (coreResponse *CoreInfoRespo
 	// 	return errorWrapper(MessageType_INSTANCE_NOT_FOUND, fmt.Errorf("instance not found"))
 	// }
 
-	resp, err := Stop()
+	static.lock.Lock()
+	defer static.lock.Unlock()
+
+	resp, err := stopLocked()
 	if err != nil {
 		return resp, err
 	}
 
-	if C.IsAndroid && static.HiddifyOptions.EnableTun {
+	if C.IsAndroid && static.hiddifyOptions().EnableTun {
 		select {
 		case <-ctx.Done():
 			return SetCoreStatus(CoreStates_STOPPED, MessageType_INSTANCE_NOT_STARTED, "restart cancelled"), nil
 		case <-time.After(time.Second):
 		}
 	}
-	return StartService(ctx, in)
+	return startServiceLocked(ctx, in)
 }

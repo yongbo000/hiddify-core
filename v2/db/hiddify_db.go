@@ -30,7 +30,26 @@ const (
 )
 
 // tableMutex serialises all access to the JSON tables in this process.
-var tableMutex sync.Mutex
+var (
+	tableMutex sync.Mutex
+	baseDir    string
+)
+
+// SetBaseDir anchors the "data" directory under dir instead of the process
+// working directory. Calling with an empty string restores the default relative
+// "data" directory.
+func SetBaseDir(dir string) {
+	tableMutex.Lock()
+	defer tableMutex.Unlock()
+	baseDir = dir
+}
+
+func resolvedDataDir() string {
+	if baseDir != "" {
+		return filepath.Join(baseDir, dataDirectory)
+	}
+	return dataDirectory
+}
 
 type tableFile[T any] struct {
 	Version int  `json:"version"`
@@ -106,7 +125,7 @@ type Table[T any] struct {
 }
 
 func (tbl *Table[T]) path() string {
-	return filepath.Join(dataDirectory, tbl.name+tableSuffix)
+	return filepath.Join(resolvedDataDir(), tbl.name+tableSuffix)
 }
 
 // load reads the table from disk. A missing file yields an empty table.
@@ -130,7 +149,8 @@ func (tbl *Table[T]) load() (*tableFile[T], error) {
 
 // save atomically writes the table to disk via a temporary file + rename.
 func (tbl *Table[T]) save(file *tableFile[T]) error {
-	if err := os.MkdirAll(dataDirectory, 0o755); err != nil {
+	dir := resolvedDataDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("failed to create data directory: %w", err)
 	}
 	file.Version = tableVersion
@@ -138,7 +158,7 @@ func (tbl *Table[T]) save(file *tableFile[T]) error {
 	if err != nil {
 		return fmt.Errorf("failed to encode table %s: %w", tbl.name, err)
 	}
-	tmp, err := os.CreateTemp(dataDirectory, tbl.name+".tmp-*")
+	tmp, err := os.CreateTemp(dir, tbl.name+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file for table %s: %w", tbl.name, err)
 	}

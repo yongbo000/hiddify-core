@@ -13,7 +13,7 @@ func SetCoreStatus(state CoreStates, msgType MessageType, message string) *CoreI
 		msg = fmt.Sprintf("%s: %s", state.String(), message)
 	}
 	Log(LogLevel_INFO, LogType_CORE, msg)
-	static.CoreState = state
+	static.setCoreState(state)
 	info := CoreInfoResponse{
 		CoreState:   state,
 		MessageType: msgType,
@@ -27,24 +27,24 @@ func SetCoreStatus(state CoreStates, msgType MessageType, message string) *CoreI
 func (s *CoreService) CoreInfoListener(req *hcommon.Empty, stream grpc.ServerStreamingServer[CoreInfoResponse]) error {
 	coreSub := static.coreInfoObserver.Subscribe(1)
 	defer static.coreInfoObserver.Unsubscribe(coreSub)
-	stream.Send(&CoreInfoResponse{
-		CoreState:   static.CoreState,
+	if err := stream.Send(&CoreInfoResponse{
+		CoreState:   static.coreState(),
 		MessageType: MessageType_EMPTY,
 		Message:     "",
-	})
+	}); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-stream.Context().Done():
 			return nil
-		case info := <-coreSub:
-			stream.Send(info)
-			// case <-time.After(500 * time.Millisecond):
-			// 	// 	info := SetCoreStatus(CoreStates_STOPPED, MessageType_EMPTY, "")
-			// 	stream.Send(&CoreInfoResponse{
-			// 		CoreState:   static.CoreState,
-			// 		MessageType: MessageType_EMPTY,
-			// 		Message:     "",
-			// 	})
+		case info, ok := <-coreSub:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(info); err != nil {
+				return err
+			}
 		}
 	}
 }

@@ -162,9 +162,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 
 		endpoints = append(endpoints, *out)
 	}
-	if len(opt.ConnectionTestUrls) == 0 {
-		opt.ConnectionTestUrls = defaultConnectionTestURLs(opt.ConnectionTestUrl)
-	}
+	testURLs := effectiveConnectionTestURLs(opt)
 	if len(tags) == 0 {
 		return fmt.Errorf("no outbounds or endpoints found")
 	}
@@ -196,8 +194,8 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 	// the hardened list filters http out, so its first entry is the best
 	// censored-network-safe choice.
 	urlTestURL := opt.ConnectionTestUrl
-	if len(opt.ConnectionTestUrls) > 0 {
-		urlTestURL = opt.ConnectionTestUrls[0]
+	if len(testURLs) > 0 {
+		urlTestURL = testURLs[0]
 	}
 	urlTest := option.Outbound{
 		Type: C.TypeURLTest,
@@ -205,7 +203,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		Options: &option.URLTestOutboundOptions{
 			Outbounds:                 urlTestTags,
 			URL:                       urlTestURL,
-			URLs:                      opt.ConnectionTestUrls,
+			URLs:                      testURLs,
 			Interval:                  badoption.Duration(opt.URLTestInterval.Duration()),
 			IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
 			Tolerance:                 50,
@@ -344,10 +342,17 @@ func contains(slice []string, item string) bool {
 	return false
 }
 
-func setExperimental(options *option.Options, hopt *HiddifyOptions) {
-	if len(hopt.ConnectionTestUrls) == 0 {
-		hopt.ConnectionTestUrls = defaultConnectionTestURLs(hopt.ConnectionTestUrl)
+func effectiveConnectionTestURLs(hopt *HiddifyOptions) []string {
+	if len(hopt.ConnectionTestUrls) > 0 {
+		out := make([]string, len(hopt.ConnectionTestUrls))
+		copy(out, hopt.ConnectionTestUrls)
+		return out
 	}
+	return defaultConnectionTestURLs(hopt.ConnectionTestUrl)
+}
+
+func setExperimental(options *option.Options, hopt *HiddifyOptions) {
+	testURLs := effectiveConnectionTestURLs(hopt)
 	// UnifiedDelay, CacheFile and Monitoring are enabled unconditionally now
 	// that the Clash API is no longer part of the build. CacheFile combats
 	// repeated rule-set downloads; Monitoring drives URLTest/group state.
@@ -361,7 +366,7 @@ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
 			Path:            "data/clash.db",
 		},
 		Monitoring: &option.MonitoringOptions{
-			URLs:           hopt.ConnectionTestUrls,
+			URLs:           testURLs,
 			Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
 			DebounceWindow: badoption.Duration(time.Millisecond * 500),
 			IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
@@ -590,7 +595,7 @@ var blockAdsRuleSetURLs = []struct {
 	{"geoip-phishing", "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-phishing.srs"},
 }
 
-func blockAdsRuleSets() []option.RuleSet {
+func blockAdsRuleSets(downloadDetour string) []option.RuleSet {
 	rulesets := make([]option.RuleSet, 0, len(blockAdsRuleSetURLs))
 	for _, entry := range blockAdsRuleSetURLs {
 		rulesets = append(rulesets, option.RuleSet{
@@ -600,7 +605,7 @@ func blockAdsRuleSets() []option.RuleSet {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            entry.url,
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: downloadDetour,
 			},
 		})
 	}
@@ -634,9 +639,9 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 
 	splitTunnelCIDRs := restrictedWireGuardCIDRs(options.Endpoints)
 	pureSplitTunnel := isPureSplitTunnelWireGuard(options)
-	// Region "cn" enables the domestic direct ruleset split; any other region
-	// is a full-tunnel proxy profile.
-	chinaSplit := !pureSplitTunnel && hopt.Region != "other"
+	// Region "cn" (or another explicit country code) enables the domestic direct
+	// ruleset split; empty or "other" is a full-tunnel proxy profile.
+	chinaSplit := !pureSplitTunnel && hopt.Region != "" && hopt.Region != "other"
 
 	strategy := effectiveStrategy(hopt)
 	directStrategy := dnsRuleStrategy(hopt, hopt.DirectDnsDomainStrategy)
@@ -707,8 +712,13 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 
 	if hopt.BlockAds {
 		// Ad/malware domains must be rejected BEFORE the catch-all DoH rules
-		// below, otherwise the unconditional dns-direct (pure split tunnel) or
-		// dns-remote rule matches first and this reject is dead code.
+		// below, and route reject must precede chinaSplit direct rules so
+		// domestic ad/tracker domains/IPs are also blocked.
+		blockAdsDetour := OutboundSelectTag
+		if pureSplitTunnel {
+			blockAdsDetour = OutboundDirectTag
+		}
+		rulesets = append(rulesets, blockAdsRuleSets(blockAdsDetour)...)
 		rejectRCode := option.DNSRCode(sdns.RcodeRefused)
 		dnsRules = append(dnsRules, option.DefaultDNSRule{
 			RawDefaultDNSRule: option.RawDefaultDNSRule{
@@ -718,6 +728,20 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 				Action: C.RuleActionTypePredefined,
 				PredefinedOptions: option.DNSRouteActionPredefined{
 					Rcode: &rejectRCode,
+				},
+			},
+		})
+		routeRules = append(routeRules, option.Rule{
+			Type: C.RuleTypeDefault,
+			DefaultOptions: option.DefaultRule{
+				RawDefaultRule: option.RawDefaultRule{
+					RuleSet: blockAdsRuleSetTags(),
+				},
+				RuleAction: option.RuleAction{
+					Action: C.RuleActionTypeReject,
+					RejectOptions: option.RejectActionOptions{
+						Method: C.RuleActionRejectMethodDefault,
+					},
 				},
 			},
 		})
@@ -803,24 +827,6 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		dnsRules = append(dnsRules,
 			routeDNSRule(option.RawDefaultDNSRule{}, DNSRemoteTag, remoteStrategy, true),
 		)
-	}
-
-	if hopt.BlockAds {
-		rulesets = append(rulesets, blockAdsRuleSets()...)
-		routeRules = append(routeRules, option.Rule{
-			Type: C.RuleTypeDefault,
-			DefaultOptions: option.DefaultRule{
-				RawDefaultRule: option.RawDefaultRule{
-					RuleSet: blockAdsRuleSetTags(),
-				},
-				RuleAction: option.RuleAction{
-					Action: C.RuleActionTypeReject,
-					RejectOptions: option.RejectActionOptions{
-						Method: C.RuleActionRejectMethodDefault,
-					},
-				},
-			},
-		})
 	}
 
 	if hopt.RouteOptions.BlockQuic {

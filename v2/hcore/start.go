@@ -68,11 +68,17 @@ func loadLastStartRequestIfNeeded(in *StartRequest) (*StartRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &StartRequest{
-		ConfigPath:    lastPath.Value.(string),
-		ConfigContent: lastContent.Value.(string),
-		ConfigName:    lastName.Value.(string),
-	}, nil
+	req := &StartRequest{}
+	if s, ok := lastPath.Value.(string); ok {
+		req.ConfigPath = s
+	}
+	if s, ok := lastContent.Value.(string); ok {
+		req.ConfigContent = s
+	}
+	if s, ok := lastName.Value.(string); ok {
+		req.ConfigName = s
+	}
+	return req, nil
 }
 
 func StartService(ctx context.Context, in *StartRequest) (coreResponse *CoreInfoResponse, err error) {
@@ -82,40 +88,50 @@ func StartService(ctx context.Context, in *StartRequest) (coreResponse *CoreInfo
 	static.lock.Lock()
 	defer static.lock.Unlock()
 
-	if static.CoreState != CoreStates_STOPPED {
-		// return errorWrapper(MessageType_ALREADY_STARTED, fmt.Errorf("instance already started"))
+	return startServiceLocked(ctx, in)
+}
+
+func startServiceLocked(ctx context.Context, in *StartRequest) (*CoreInfoResponse, error) {
+	if static.coreState() != CoreStates_STOPPED {
 		return &CoreInfoResponse{
-			CoreState:   static.CoreState,
+			CoreState:   static.coreState(),
 			MessageType: MessageType_ALREADY_STARTED,
 			Message:     "instance already started",
 		}, nil
 	}
 	SetCoreStatus(CoreStates_STARTING, MessageType_EMPTY, "")
 
-	in, err = loadLastStartRequestIfNeeded(in)
+	in, err := loadLastStartRequestIfNeeded(in)
 	if err != nil {
-		return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
+		return errorWrapperLocked(MessageType_ERROR_BUILDING_CONFIG, err)
 	}
 
 	static.previousStartRequest = in
 	options, err := BuildConfig(ctx, in)
 	if err != nil {
-		return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
+		return errorWrapperLocked(MessageType_ERROR_BUILDING_CONFIG, err)
 	}
-	saveLastStartRequest(in)
+	_ = saveLastStartRequest(in)
 
 	Log(LogLevel_DEBUG, LogType_CORE, "Main Service pre start")
 	if err := service_manager.OnMainServicePreStart(options); err != nil {
-		return errorWrapper(MessageType_ERROR_EXTENSION, err)
+		return errorWrapperLocked(MessageType_ERROR_EXTENSION, err)
+	}
+	if options.Log != nil && options.Log.Output != "" {
+		logPath := options.Log.Output
+		if !filepath.IsAbs(logPath) && sWorkingPath != "" {
+			logPath = filepath.Join(sWorkingPath, logPath)
+		}
+		truncateFileIfLarge(logPath, maxBoxLogBytes)
 	}
 	currentBuildConfigPath := filepath.Join(sWorkingPath, "data/current-config.json")
 	Log(LogLevel_DEBUG, LogType_CORE, "Saving config to ", currentBuildConfigPath)
 
 	config.SaveCurrentConfig(ctx, currentBuildConfigPath, *options)
-	if static.debug {
+	if static.isDebug() {
 		pout, err := options.MarshalJSONContext(ctx)
 		if err != nil {
-			return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
+			return errorWrapperLocked(MessageType_ERROR_BUILDING_CONFIG, err)
 		}
 		Log(LogLevel_INFO, LogType_CORE, "Current Config is:\n", string(pout))
 	}
@@ -123,8 +139,6 @@ func StartService(ctx context.Context, in *StartRequest) (coreResponse *CoreInfo
 	if static.globalPlatformInterface != nil {
 		platformWrapper := libbox.WrapPlatformInterface(static.globalPlatformInterface)
 		service.MustRegister[adapter.PlatformInterface](ctx, platformWrapper)
-		// } else {
-		// 	service.MustRegister[adapter.PlatformInterface](ctx, (*adapter.PlatformInterface)nil)
 	}
 	Log(LogLevel_DEBUG, LogType_CORE, "Stating Service with delay ?", in.DelayStart)
 	if in.DelayStart {
@@ -133,10 +147,10 @@ func StartService(ctx context.Context, in *StartRequest) (coreResponse *CoreInfo
 	libbox.SetMemoryLimit(C.IsIos || !in.DisableMemoryLimit)
 	instance, err := NewService(ctx, *options)
 	if err != nil {
-		return errorWrapper(MessageType_START_SERVICE, err)
+		return errorWrapperLocked(MessageType_START_SERVICE, err)
 	}
-	static.StartedService = instance
-	if static.debug {
+	static.setStartedService(instance)
+	if static.isDebug() {
 		dumpGoroutinesToFile(fmt.Sprint(sWorkingPath, "/data/goroutine-start.log"))
 	}
 	for inb := range options.Inbounds {

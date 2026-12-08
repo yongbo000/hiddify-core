@@ -25,7 +25,7 @@ func (h *HiddifyInstance) readStatus(prev *SystemInfo) *SystemInfo {
 	message.Goroutines = int32(runtime.NumGoroutine())
 	message.ConnectionsOut = int32(conntrack.Count())
 
-	if ss := h.StartedService; ss != nil {
+	if ss := h.startedService(); ss != nil {
 		status := ss.ReadStatus()
 		message.DownlinkTotal = status.DownlinkTotal
 		message.UplinkTotal = status.UplinkTotal
@@ -100,9 +100,6 @@ func (h *HiddifyInstance) GetSystemInfo(stream grpc.ServerStreamingServer[System
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
-	deadline := time.NewTimer(10 * time.Second)
-	defer deadline.Stop()
-
 	ctx := h.Context()
 	if ctx == nil {
 		return E.New("service not ready")
@@ -110,6 +107,7 @@ func (h *HiddifyInstance) GetSystemInfo(stream grpc.ServerStreamingServer[System
 	current_status := h.readStatus(nil)
 	if err := stream.Send(current_status); err != nil {
 		Log(LogLevel_ERROR, LogType_CORE, "send System Info failed", err)
+		return err
 	}
 	for {
 		select {
@@ -120,8 +118,8 @@ func (h *HiddifyInstance) GetSystemInfo(stream grpc.ServerStreamingServer[System
 		case <-ticker.C:
 			current_status = h.readStatus(current_status)
 			if err := stream.Send(current_status); err != nil {
-				// return err
 				Log(LogLevel_ERROR, LogType_CORE, "send System Info failed", err)
+				return err
 			}
 		}
 	}

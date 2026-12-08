@@ -6,17 +6,30 @@ import (
 )
 
 func errorWrapper(state MessageType, err error) (*CoreInfoResponse, error) {
+	static.lock.Lock()
+	defer static.lock.Unlock()
+	return errorWrapperLocked(state, err)
+}
+
+func errorWrapperLocked(state MessageType, err error) (*CoreInfoResponse, error) {
 	Log(LogLevel_FATAL, LogType_CORE, err.Error())
-	StopAndAlert(MessageType_UNEXPECTED_ERROR, err.Error())
+	if ss := static.startedService(); ss != nil {
+		_ = ss.CloseService()
+		ss.Dispose()
+		static.setStartedService(nil)
+	}
 	return SetCoreStatus(CoreStates_STOPPED, state, err.Error()), err
 }
 
 func StopAndAlert(msgType MessageType, message string) {
+	static.lock.Lock()
+	defer static.lock.Unlock()
 	SetCoreStatus(CoreStates_STOPPED, msgType, message)
 
-	if ss := static.StartedService; ss != nil {
-		ss.CloseService()
-		static.StartedService = nil
+	if ss := static.startedService(); ss != nil {
+		_ = ss.CloseService()
+		ss.Dispose()
+		static.setStartedService(nil)
 	}
 }
 
@@ -32,7 +45,3 @@ func Close(mode SetupMode) error {
 
 	return err
 }
-
-// func (s *CoreService) Status(ctx context.Context, empty *hcommon.Empty) (*CoreInfoResponse, error) {
-// 	return Status()
-// }

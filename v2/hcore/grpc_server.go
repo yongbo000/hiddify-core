@@ -9,10 +9,10 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
-	"io"
-
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	sync "sync"
@@ -23,13 +23,43 @@ import (
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
 	"github.com/hiddify/hiddify-core/v2/hello"
 	hutils "github.com/hiddify/hiddify-core/v2/hutils"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/keepalive"
 )
+
+const (
+	maxStderrLogBytes = 512 * 1024
+	maxBoxLogBytes    = 1024 * 1024
+)
+
+func truncateFileIfLarge(path string, maxBytes int64) {
+	if path == "" || maxBytes <= 0 {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() <= maxBytes {
+		return
+	}
+	_ = os.Truncate(path, 0)
+}
+
+func grpcServerKeepaliveOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    30 * time.Second,
+			Timeout: 10 * time.Second,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
+}
 
 type CoreService struct {
 	UnimplementedCoreServer
@@ -42,13 +72,21 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
 	})
 	mu.Lock()
 	defer mu.Unlock()
-	if grpcServer[params.Mode] != nil {
+	if getGrpcServer(params.Mode) != nil {
 		Log(LogLevel_WARNING, LogType_CORE, "grpcServer already started")
 		return nil
 	}
+	if C.IsIos {
+		runtime.GOMAXPROCS(2)
+		libbox.SetMemoryLimit(true)
+	}
 	static.BaseContext = libbox.BaseContext(platformInterface)
+	static.optionsMu.Lock()
+	static.baseDebug = params.Debug
 	static.debug = params.Debug
+	static.optionsMu.Unlock()
 	static.globalPlatformInterface = platformInterface
+	db.SetBaseDir(params.WorkingDir)
 	tcpConn := true // runtime.GOOS == "windows" // TODO add TVOS
 	libbox.Setup(
 		&libbox.SetupOptions{
@@ -61,36 +99,17 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
 			Debug:           params.Debug,
 		})
 
-	hutils.RedirectStderr(fmt.Sprint(params.WorkingDir, "/data/stderr", params.Mode, ".log"))
+	stderrLogPath := filepath.Join(params.WorkingDir, "data", fmt.Sprintf("stderr%d.log", params.Mode))
+	truncateFileIfLarge(stderrLogPath, maxStderrLogBytes)
+	hutils.RedirectStderr(stderrLogPath)
 
 	Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("libbox.Setup success %s %s %s %v", params.BasePath, params.WorkingDir, params.TempDir, tcpConn))
 
 	sWorkingPath = params.WorkingDir
-	os.Chdir(sWorkingPath)
+	_ = os.Chdir(sWorkingPath)
 	sTempPath = params.TempDir
 	sUserID = os.Getuid()
 	sGroupID = os.Getgid()
-
-	var defaultWriter io.Writer
-	if !params.Debug {
-		defaultWriter = io.Discard
-	}
-	factory, err := log.New(
-		log.Options{
-			DefaultWriter: defaultWriter,
-			BaseTime:      time.Now(),
-			Observable:    true,
-			// Options: option.LogOptions{
-			// 	Disabled: false,
-			// 	Level:    "trace",
-			// 	Output:   "stdout",
-			// },
-		})
-	static.CoreLogFactory = factory
-
-	if err != nil {
-		return E.Cause(err, "create logger")
-	}
 
 	Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("StartGrpcServerByMode %s %d\n", params.Listen, params.Mode))
 	switch params.Mode {
@@ -106,19 +125,14 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
 	settings := db.GetTable[hcommon.AppSettings]()
 	val, err := settings.Get("HiddifySettingsJson")
 	Log(LogLevel_DEBUG, LogType_CORE, "HiddifySettingsJson", val, err)
-	if val == nil || err != nil {
-		// if params.Mode == SetupMode_GRPC_BACKGROUND_INSECURE {
-		_, err := ChangeHiddifySettings(&ChangeHiddifySettingsRequest{HiddifySettingsJson: ""}, false)
-		if err != nil {
-			Log(LogLevel_ERROR, LogType_CORE, E.Cause(err, "ChangeHiddifySettings").Error())
+	settingsJSON := ""
+	if val != nil && err == nil {
+		if str, ok := val.Value.(string); ok {
+			settingsJSON = str
 		}
-	} else {
-		// settings := db.GetTable[hcommon.AppSettings]()
-		_, err := ChangeHiddifySettings(&ChangeHiddifySettingsRequest{HiddifySettingsJson: val.Value.(string)}, false)
-		if err != nil {
-			Log(LogLevel_ERROR, LogType_CORE, E.Cause(err, "ChangeHiddifySettings").Error())
-		}
-
+	}
+	if _, err := ChangeHiddifySettings(&ChangeHiddifySettingsRequest{HiddifySettingsJson: settingsJSON}, false); err != nil {
+		Log(LogLevel_ERROR, LogType_CORE, E.Cause(err, "ChangeHiddifySettings").Error())
 	}
 	return InitHiddifyService()
 }
@@ -129,7 +143,7 @@ func StartGrpcServer(listenAddressG string, service string) (*grpc.Server, error
 		log.Error("failed to listen: %v", err)
 		return nil, err
 	}
-	s := grpc.NewServer()
+	s := grpc.NewServer(grpcServerKeepaliveOptions()...)
 	if service == "core" {
 		// Setup("./tmp/", "./tmp", "./tmp", 11111, false)
 		RegisterCoreServer(s, &CoreService{})
@@ -194,12 +208,8 @@ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server,
 	}
 	// Convert the port from string to uint16
 	portStr := strings.Split(listenAddressG, ":")[1]
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
+	if _, err := strconv.ParseUint(portStr, 10, 16); err != nil {
 		return nil, fmt.Errorf("failed to convert port %s to uint16: %v", portStr, err)
-	}
-	if hutils.IsPortInUse(uint16(port)) {
-		return nil, fmt.Errorf("port %s is already in use", portStr)
 	}
 
 	srv, err := newGrpcServerByMode(mode)
@@ -269,8 +279,9 @@ func getGrpcServer(mode SetupMode) *grpc.Server {
 
 // newGrpcServerByMode builds an unstarted gRPC server for the given mode.
 func newGrpcServerByMode(mode SetupMode) (*grpc.Server, error) {
+	opts := grpcServerKeepaliveOptions()
 	if mode == SetupMode_GRPC_BACKGROUND_INSECURE || mode == SetupMode_GRPC_NORMAL_INSECURE {
-		return grpc.NewServer(), nil
+		return grpc.NewServer(opts...), nil
 	}
 
 	table := db.GetTable[hcommon.AppSettings]()
@@ -312,7 +323,8 @@ func newGrpcServerByMode(mode SetupMode) (*grpc.Server, error) {
 
 	// Create a new gRPC server with TLS credentials
 	creds := credentials.NewTLS(tlsConfig)
-	return grpc.NewServer(grpc.Creds(creds)), nil
+	opts = append(opts, grpc.Creds(creds))
+	return grpc.NewServer(opts...), nil
 }
 
 // GetGrpcServerPublicKey returns the gRPC server's public key.

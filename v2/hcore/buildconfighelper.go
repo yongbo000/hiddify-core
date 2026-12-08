@@ -30,14 +30,7 @@ func BuildConfig(ctx context.Context, in *StartRequest) (*option.Options, error)
 
 	readOpt := &config.ReadOptions{Content: in.ConfigContent, Path: in.ConfigPath}
 	if !in.EnableRawConfig {
-		// hcontent, err := json.MarshalIndent(static.HiddifyOptions, "", " ")
-		// if err != nil {
-		// 	return nil, err
-		// }
-
-		// Log(LogLevel_DEBUG, LogType_CORE, "Building config ", string(hcontent))
-		// Log(LogLevel_DEBUG, LogType_CORE, "Building config ")
-		return config.BuildConfig(ctx, static.HiddifyOptions, readOpt)
+		return config.BuildConfig(ctx, static.hiddifyOptions(), readOpt)
 	}
 	return config.ReadSingOptions(ctx, readOpt)
 
@@ -47,10 +40,14 @@ func (s *CoreService) Parse(ctx context.Context, in *ParseRequest) (*ParseRespon
 	return Parse(libbox.FromContext(ctx, nil), in)
 }
 
-func Parse(ctx context.Context, in *ParseRequest) (*ParseResponse, error) {
-	defer config.DeferPanicToError("parse", func(err error) {
-		Log(LogLevel_FATAL, LogType_CONFIG, err.Error())
-		StopAndAlert(MessageType_UNEXPECTED_ERROR, err.Error())
+func Parse(ctx context.Context, in *ParseRequest) (resp *ParseResponse, err error) {
+	defer config.DeferPanicToError("parse", func(recovered error) {
+		Log(LogLevel_FATAL, LogType_CONFIG, recovered.Error())
+		resp = &ParseResponse{
+			ResponseCode: hcommon.ResponseCode_FAILED,
+			Message:      recovered.Error(),
+		}
+		err = recovered
 	})
 
 	path := in.TempPath
@@ -58,7 +55,7 @@ func Parse(ctx context.Context, in *ParseRequest) (*ParseResponse, error) {
 		path = in.ConfigPath
 	}
 
-	config, err := config.ParseConfigBytes(ctx, &config.ReadOptions{Content: in.Content, Path: path}, true, static.HiddifyOptions, false)
+	parsedBytes, err := config.ParseConfigBytes(ctx, &config.ReadOptions{Content: in.Content, Path: path}, true, static.hiddifyOptions(), false)
 	if err != nil {
 		return &ParseResponse{
 			ResponseCode: hcommon.ResponseCode_FAILED,
@@ -66,7 +63,7 @@ func Parse(ctx context.Context, in *ParseRequest) (*ParseResponse, error) {
 		}, err
 	}
 	if in.ConfigPath != "" {
-		err = os.WriteFile(in.ConfigPath, config, 0o644)
+		err = os.WriteFile(in.ConfigPath, parsedBytes, 0o644)
 		if err != nil {
 			return &ParseResponse{
 				ResponseCode: hcommon.ResponseCode_FAILED,
@@ -76,52 +73,56 @@ func Parse(ctx context.Context, in *ParseRequest) (*ParseResponse, error) {
 	}
 	return &ParseResponse{
 		ResponseCode: hcommon.ResponseCode_OK,
-		Content:      string(config),
+		Content:      string(parsedBytes),
 		Message:      "",
-	}, err
+	}, nil
 }
 
 func (s *CoreService) ChangeHiddifySettings(ctx context.Context, in *ChangeHiddifySettingsRequest) (*CoreInfoResponse, error) {
 	return ChangeHiddifySettings(in, true)
 }
 
+func parseLogLevel(level string) LogLevel {
+	switch level {
+	case "debug":
+		return LogLevel_DEBUG
+	case "info":
+		return LogLevel_INFO
+	case "warn":
+		return LogLevel_WARNING
+	case "error":
+		return LogLevel_ERROR
+	case "fatal":
+		return LogLevel_FATAL
+	case "trace":
+		return LogLevel_TRACE
+	default:
+		return LogLevel_INFO
+	}
+}
+
 func ChangeHiddifySettings(in *ChangeHiddifySettingsRequest, insert bool) (*CoreInfoResponse, error) {
-	static.HiddifyOptions = config.DefaultHiddifyOptions()
-	defer func() {
-		switch static.HiddifyOptions.LogLevel {
-		case "debug":
-			static.logLevel = LogLevel_DEBUG
-		case "info":
-			static.logLevel = LogLevel_INFO
-		case "warn":
-			static.logLevel = LogLevel_WARNING
-		case "error":
-			static.logLevel = LogLevel_ERROR
-		case "fatal":
-			static.logLevel = LogLevel_FATAL
-		case "trace":
-			static.logLevel = LogLevel_TRACE
-		default:
-			static.logLevel = LogLevel_INFO
+	opts := config.DefaultHiddifyOptions()
+	if in.HiddifySettingsJson != "" {
+		if err := json.Unmarshal([]byte(in.HiddifySettingsJson), opts); err != nil {
+			return nil, err
 		}
-		static.debug = static.debug || static.logLevel <= LogLevel_DEBUG
-	}()
-
-	if in.HiddifySettingsJson == "" {
-		return &CoreInfoResponse{}, nil
-	}
-	if insert {
-		settings := db.GetTable[hcommon.AppSettings]()
-		settings.UpdateInsert(&hcommon.AppSettings{
-			Id:    "HiddifySettingsJson",
-			Value: in.HiddifySettingsJson,
-		})
+		if insert {
+			settings := db.GetTable[hcommon.AppSettings]()
+			if err := settings.UpdateInsert(&hcommon.AppSettings{
+				Id:    "HiddifySettingsJson",
+				Value: in.HiddifySettingsJson,
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
 
-	err := json.Unmarshal([]byte(in.HiddifySettingsJson), static.HiddifyOptions)
-	if err != nil {
-		return nil, err
-	}
+	static.optionsMu.Lock()
+	static.HiddifyOptions = opts
+	static.logLevel = parseLogLevel(opts.LogLevel)
+	static.debug = static.baseDebug || static.logLevel <= LogLevel_DEBUG
+	static.optionsMu.Unlock()
 
 	return &CoreInfoResponse{}, nil
 }
@@ -130,21 +131,18 @@ func (s *CoreService) GenerateConfig(ctx context.Context, in *GenerateConfigRequ
 	return GenerateConfig(libbox.FromContext(ctx, nil), in)
 }
 
-func GenerateConfig(ctx context.Context, in *GenerateConfigRequest) (*GenerateConfigResponse, error) {
-	defer config.DeferPanicToError("generateConfig", func(err error) {
-		Log(LogLevel_FATAL, LogType_CONFIG, err.Error())
-		StopAndAlert(MessageType_UNEXPECTED_ERROR, err.Error())
+func GenerateConfig(ctx context.Context, in *GenerateConfigRequest) (resp *GenerateConfigResponse, err error) {
+	defer config.DeferPanicToError("generateConfig", func(recovered error) {
+		Log(LogLevel_FATAL, LogType_CONFIG, recovered.Error())
+		err = recovered
 	})
-	if static.HiddifyOptions == nil {
-		static.HiddifyOptions = config.DefaultHiddifyOptions()
-	}
-	config, err := config.ParseBuildConfigBytes(ctx, static.HiddifyOptions, &config.ReadOptions{Path: in.Path})
+	builtBytes, err := config.ParseBuildConfigBytes(ctx, static.hiddifyOptions(), &config.ReadOptions{Path: in.Path})
 	if err != nil {
 		return nil, err
 	}
 
 	return &GenerateConfigResponse{
-		ConfigContent: string(config),
+		ConfigContent: string(builtBytes),
 	}, nil
 }
 

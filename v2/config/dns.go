@@ -179,8 +179,16 @@ func extractProxyServerDomains(options *option.Options) []string {
 		}
 	}
 	for _, endpoint := range options.Endpoints {
-		wgOptions, isWireGuard := endpoint.Options.(*option.WireGuardEndpointOptions)
-		if !isWireGuard || wgOptions == nil {
+		var wgOptions *option.WireGuardEndpointOptions
+		switch opts := endpoint.Options.(type) {
+		case *option.WireGuardEndpointOptions:
+			wgOptions = opts
+		case option.WireGuardEndpointOptions:
+			wgOptions = &opts
+		default:
+			continue
+		}
+		if wgOptions == nil {
 			continue
 		}
 		for _, peer := range wgOptions.Peers {
@@ -265,15 +273,19 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 	if res, _ := getHostnameIfNotIP(dnsurl); res == "" {
 		domain_resolver = ""
 	}
+	dialerOpts := option.DialerOptions{
+		Detour:         detour,
+		ConnectTimeout: badoption.Duration(5 * time.Second),
+	}
+	if domain_resolver != "" {
+		dialerOpts.DomainResolver = &option.DomainResolveOptions{
+			Server:   domain_resolver,
+			Strategy: option.DomainStrategy(C.DomainStrategyPreferIPv4),
+		}
+	}
 	remoteOptions := option.RemoteDNSServerOptions{
 		RawLocalDNSServerOptions: option.RawLocalDNSServerOptions{
-			DialerOptions: option.DialerOptions{
-				Detour: detour,
-				DomainResolver: &option.DomainResolveOptions{
-					Server:   domain_resolver,
-					Strategy: option.DomainStrategy(C.DomainStrategyPreferIPv4),
-				},
-			},
+			DialerOptions: dialerOpts,
 		},
 	}
 	o := option.DNSServerOptions{
