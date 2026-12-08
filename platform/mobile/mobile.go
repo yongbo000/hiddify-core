@@ -1,6 +1,10 @@
 package mobile
 
 import (
+	"context"
+	"fmt"
+
+	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
 	hcore "github.com/hiddify/hiddify-core/v2/hcore"
 
 	_ "github.com/sagernet/gomobile"
@@ -18,6 +22,41 @@ type SetupOptions struct {
 	FixAndroidStack bool
 }
 
+func InitForeground(basePath, workingDir, tempDir string, debug bool) error {
+	return hcore.InitForeground(basePath, workingDir, tempDir, debug)
+}
+
+func ParseConfig(tempPath, configPath, content string) (string, error) {
+	resp, err := hcore.Parse(libbox.FromContext(context.Background(), nil), &hcore.ParseRequest{
+		TempPath:   tempPath,
+		ConfigPath: configPath,
+		Content:    content,
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp == nil {
+		return "", fmt.Errorf("empty parse response")
+	}
+	if resp.ResponseCode != hcommon.ResponseCode_OK {
+		return "", fmt.Errorf("%s %s", resp.ResponseCode.String(), resp.Message)
+	}
+	return resp.Content, nil
+}
+
+func ChangeHiddifySettings(settingsJson string) error {
+	resp, err := hcore.ChangeHiddifySettings(&hcore.ChangeHiddifySettingsRequest{
+		HiddifySettingsJson: settingsJson,
+	}, true)
+	if err != nil {
+		return err
+	}
+	if resp != nil && resp.MessageType != hcore.MessageType_EMPTY {
+		return fmt.Errorf("%s %s", resp.MessageType.String(), resp.Message)
+	}
+	return nil
+}
+
 func Setup(opt *SetupOptions, platformInterface libbox.PlatformInterface) error {
 	return hcore.Setup(&hcore.SetupRequest{
 		BasePath:          opt.BasePath,
@@ -30,24 +69,26 @@ func Setup(opt *SetupOptions, platformInterface libbox.PlatformInterface) error 
 		Secret:            opt.Secret,
 		FixAndroidStack:   opt.FixAndroidStack,
 	}, platformInterface)
-
-	// return hcore.Start(17078)
 }
 
-// func Start(configPath string, configContent string, platformInterface libbox.PlatformInterface) (*hcore.CoreInfoResponse, error) {
-// 	state, err := hcore.StartWithPlatformInterface(&hcore.StartRequest{
-// 		ConfigContent: configContent,
-// 		ConfigPath:    configPath,
-// 	}, platformInterface)
-// 	return state, err
-// }
-
 func Start(configPath string, configContent string) error {
-	_, err := hcore.StartService(libbox.BaseContext(nil), &hcore.StartRequest{
-		ConfigPath:    configPath,
-		ConfigContent: configContent,
+	return StartWithOptions(configPath, configContent, "", false)
+}
+
+func StartWithOptions(configPath, configContent, configName string, disableMemoryLimit bool) error {
+	resp, err := hcore.StartWithBaseContext(&hcore.StartRequest{
+		ConfigPath:         configPath,
+		ConfigContent:      configContent,
+		ConfigName:         configName,
+		DisableMemoryLimit: disableMemoryLimit,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if resp != nil && resp.MessageType != hcore.MessageType_EMPTY && resp.MessageType != hcore.MessageType_ALREADY_STARTED {
+		return fmt.Errorf("%s %s", resp.MessageType.String(), resp.Message)
+	}
+	return nil
 }
 
 func Stop() error {

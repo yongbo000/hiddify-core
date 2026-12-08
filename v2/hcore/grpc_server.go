@@ -65,6 +65,48 @@ type CoreService struct {
 	UnimplementedCoreServer
 }
 
+// InitForeground initializes paths, libbox, DB, and persisted HiddifySettings
+// for in-process mobile calls (Parse / ChangeHiddifySettings) without binding
+// a loopback TCP gRPC server.
+func InitForeground(basePath, workingDir, tempDir string, debug bool) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if C.IsIos {
+		runtime.GOMAXPROCS(2)
+		libbox.SetMemoryLimit(true)
+	}
+	static.BaseContext = libbox.BaseContext(nil)
+	static.optionsMu.Lock()
+	static.baseDebug = debug
+	static.debug = debug
+	static.optionsMu.Unlock()
+	db.SetBaseDir(workingDir)
+	libbox.Setup(&libbox.SetupOptions{
+		BasePath:    basePath,
+		WorkingPath: workingDir,
+		TempPath:    tempDir,
+		LogMaxLines: 100,
+		Debug:       debug,
+	})
+	sWorkingPath = workingDir
+	sTempPath = tempDir
+	sUserID = os.Getuid()
+	sGroupID = os.Getgid()
+
+	settings := db.GetTable[hcommon.AppSettings]()
+	val, err := settings.Get("HiddifySettingsJson")
+	settingsJSON := ""
+	if val != nil && err == nil {
+		if str, ok := val.Value.(string); ok {
+			settingsJSON = str
+		}
+	}
+	if _, err := ChangeHiddifySettings(&ChangeHiddifySettingsRequest{HiddifySettingsJson: settingsJSON}, false); err != nil {
+		Log(LogLevel_ERROR, LogType_CORE, E.Cause(err, "ChangeHiddifySettings").Error())
+	}
+	return nil
+}
+
 func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) error {
 	defer config.DeferPanicToError("setup", func(err error) {
 		Log(LogLevel_FATAL, LogType_CORE, err.Error())

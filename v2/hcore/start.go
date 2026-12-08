@@ -21,6 +21,14 @@ func (s *CoreService) Start(ctx context.Context, in *StartRequest) (*CoreInfoRes
 	return Start(static.BaseContext, in)
 }
 
+func StartWithBaseContext(in *StartRequest) (*CoreInfoResponse, error) {
+	ctx := static.BaseContext
+	if ctx == nil {
+		ctx = libbox.BaseContext(nil)
+	}
+	return StartService(ctx, in)
+}
+
 func Start(ctx context.Context, in *StartRequest) (*CoreInfoResponse, error) {
 	return StartService(ctx, in)
 }
