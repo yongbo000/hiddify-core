@@ -107,7 +107,7 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 			DirectPort:     12337,
 			MTU:            1400,
 			StrictRoute:    true,
-			TUNStack:       "mixed",
+			TUNStack:       "system",
 		},
 		URLTestOptions: URLTestOptions{
 			ConnectionTestUrl: "https://cp.cloudflare.com",

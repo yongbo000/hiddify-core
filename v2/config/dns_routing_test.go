@@ -427,15 +427,18 @@ func TestScenario1VLESSRealityChinaSplit(t *testing.T) {
 		}
 	}
 
-	// Route rule ordering: sniff, hijack-dns, (no WG CIDR), BypassLAN, .cn, rule_set.
-	if built.Route.Rules[0].DefaultOptions.Action != C.RuleActionTypeSniff {
-		t.Errorf("first route rule must be sniff, got %v", built.Route.Rules[0].DefaultOptions.Action)
+	// Route rule ordering: port-53 hijack-dns, sniff, protocol-dns hijack-dns, (no WG CIDR), BypassLAN, .cn, rule_set.
+	if built.Route.Rules[0].DefaultOptions.Action != C.RuleActionTypeHijackDNS || len(built.Route.Rules[0].DefaultOptions.Port) != 1 || built.Route.Rules[0].DefaultOptions.Port[0] != 53 {
+		t.Errorf("first route rule must be port-53 hijack-dns, got %+v", built.Route.Rules[0].DefaultOptions)
 	}
-	if built.Route.Rules[1].DefaultOptions.Action != C.RuleActionTypeHijackDNS {
-		t.Errorf("second route rule must be hijack-dns, got %v", built.Route.Rules[1].DefaultOptions.Action)
+	if built.Route.Rules[1].DefaultOptions.Action != C.RuleActionTypeSniff {
+		t.Errorf("second route rule must be sniff, got %v", built.Route.Rules[1].DefaultOptions.Action)
 	}
-	if built.Route.Rules[2].DefaultOptions.IPIsPrivate != true {
-		t.Errorf("expected BypassLAN directly after hijack-dns, got %+v", built.Route.Rules[2].DefaultOptions.RawDefaultRule)
+	if built.Route.Rules[2].DefaultOptions.Action != C.RuleActionTypeHijackDNS {
+		t.Errorf("third route rule must be hijack-dns, got %v", built.Route.Rules[2].DefaultOptions.Action)
+	}
+	if built.Route.Rules[3].DefaultOptions.IPIsPrivate != true {
+		t.Errorf("expected BypassLAN directly after hijack-dns, got %+v", built.Route.Rules[3].DefaultOptions.RawDefaultRule)
 	}
 }
 
@@ -616,8 +619,8 @@ func TestScenario4MixedSplitWireGuardAndVLESSReality(t *testing.T) {
 	if privateIndex := routeRuleIndexForPrivate(built); privateIndex < 0 || privateIndex <= cidrIndex {
 		t.Errorf("expected the WG CIDR (%d) before BypassLAN (%d)", cidrIndex, privateIndex)
 	}
-	if cidrIndex != 2 {
-		t.Errorf("expected the WG CIDR rule at index 2 (after sniff/hijack-dns), got %d", cidrIndex)
+	if cidrIndex != 3 {
+		t.Errorf("expected the WG CIDR rule at index 3 (after port-53 hijack-dns/sniff/protocol hijack-dns), got %d", cidrIndex)
 	}
 
 	// Mixed mode still splits domestic traffic and keeps the proxied DNS.

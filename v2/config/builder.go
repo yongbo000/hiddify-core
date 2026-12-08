@@ -63,12 +63,12 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	setExperimental(&options, hopts)
 
 	setLog(&options, hopts)
-	setInbound(&options, hopts)
 	staticIPs := make(map[string][]string)
 	// setNTP(&options)
 	if err := setOutbounds(&options, input, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
+	setInbound(&options, hopts)
 	if err := setDns(&options, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
@@ -411,16 +411,36 @@ func isIPv6Enabled(hopt *HiddifyOptions) bool {
 	return isIPv6Supported()
 }
 
+func hasWireGuardEndpoint(options *option.Options) bool {
+	if options == nil {
+		return false
+	}
+	for _, ep := range options.Endpoints {
+		if ep.Type == C.TypeWireGuard {
+			return true
+		}
+	}
+	return false
+}
+
 func setInbound(options *option.Options, hopt *HiddifyOptions) {
 	// This build ships only the TUN inbound. redirect/tproxy/mixed/dns inbounds
 	// were removed from the registry, so generating them would fail at startup.
 	if hopt.EnableTun {
+		mtu := hopt.MTU
+		// On iOS, VLESS-only profiles can safely use a 4064B utun MTU (halving/thirding
+		// packet copies over the system stack). Keep 1400 when WireGuard is present so
+		// inner packets do not fragment against WG's 1280 MTU.
+		if C.IsIos && !hasWireGuardEndpoint(options) && (mtu == 0 || mtu == 1400) {
+			mtu = 4064
+		}
 		opts := option.TunInboundOptions{
 			Stack:       hopt.TUNStack,
-			MTU:         hopt.MTU,
+			MTU:         mtu,
 			AutoRoute:   true,
 			StrictRoute: hopt.StrictRoute,
 			Address:     tunInboundAddresses(hopt),
+			UDPTimeout:  option.UDPTimeoutCompat(60 * time.Second),
 		}
 		tunInbound := option.Inbound{
 			Type: C.TypeTun,
@@ -651,12 +671,34 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	// resolved by the direct DoH pool, never through the tunnel they open.
 	dnsRules = append(dnsRules, proxyServerDomainDNSRules(options, hopt)...)
 
-	// Route: sniffing first, then hijack plaintext DNS into the DNS module.
+	// Route: fast-path port 53 directly into hijack-dns (avoids sniffing overhead
+	// on standard DNS packets), then sniff TLS/HTTP/QUIC/DNS with a 150ms cap,
+	// and hijack any non-53 plaintext DNS detected by the sniffer.
+	routeRules = append(routeRules, option.Rule{
+		Type: C.RuleTypeDefault,
+		DefaultOptions: option.DefaultRule{
+			RawDefaultRule: option.RawDefaultRule{
+				Port: []uint16{53},
+			},
+			RuleAction: option.RuleAction{
+				Action: C.RuleActionTypeHijackDNS,
+			},
+		},
+	})
 	routeRules = append(routeRules, option.Rule{
 		Type: C.RuleTypeDefault,
 		DefaultOptions: option.DefaultRule{
 			RuleAction: option.RuleAction{
 				Action: C.RuleActionTypeSniff,
+				SniffOptions: option.RouteActionSniff{
+					Sniffer: badoption.Listable[string]{
+						C.ProtocolTLS,
+						C.ProtocolHTTP,
+						C.ProtocolQUIC,
+						C.ProtocolDNS,
+					},
+					Timeout: badoption.Duration(150 * time.Millisecond),
+				},
 			},
 		},
 	})
