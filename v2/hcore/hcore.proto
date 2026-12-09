@@ -104,6 +104,12 @@ message OutboundInfo {
   string tag_display = 12;
   int64 upload = 15;
   int64 download = 16;
+  // Stability over the recent probe window (stability-first auto selection).
+  float success_rate = 17;     // 0..1 over the window; 1 when there are no samples
+  int32 jitter = 18;           // mean absolute deviation of handshake-inclusive probe time (ms)
+  int32 sample_count = 19;     // number of probes in the window
+  bool unstable = 20;          // excluded from automatic selection (low success rate / confirmed down)
+  int32 stability_score = 21;  // lower is better; 0 when unknown
 }
 
 message IpInfo {

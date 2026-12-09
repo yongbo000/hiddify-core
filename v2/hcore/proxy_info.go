@@ -7,6 +7,7 @@ import (
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/monitoring"
+	"github.com/sagernet/sing-box/common/urltest"
 	G "github.com/sagernet/sing-box/protocol/group"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
@@ -49,6 +50,14 @@ func (h *HiddifyInstance) GetProxyInfo(url_test_history *adapter.URLTestHistory,
 		out.UrlTestDelay = int32(url_test_history.Delay)
 		if url_test_history.IsFromCache {
 			out.UrlTestDelay = 0
+		}
+		stability := urltest.Summarize(url_test_history, time.Now())
+		out.SuccessRate = float32(stability.SuccessRate)
+		out.Jitter = int32(stability.Jitter)
+		out.SampleCount = int32(stability.Samples)
+		out.Unstable = stability.Samples > 0 && (stability.Down || stability.SuccessRate < urltest.MinSuccessRate-1e-9)
+		if stability.Score != ^uint32(0) {
+			out.StabilityScore = int32(min(stability.Score, uint32(1<<31-1)))
 		}
 		if url_test_history.IpInfo != nil {
 			out.Ipinfo = &IpInfo{
