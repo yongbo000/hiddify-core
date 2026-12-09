@@ -198,6 +198,37 @@ message UrlTestRequest {
   string tag = 1;
 }
 
+// Health history of outbounds (probe results over time).
+message OutboundHealthHistoryRequest {
+  repeated string tags = 1;   // empty = all user-visible outbounds
+  int64 since_unix = 2;       // start of the range (unix seconds)
+  int32 bucket_seconds = 3;   // aggregation step, >= 60
+}
+
+message HealthPoint {
+  int64 start_unix = 1;       // bucket start (unix seconds)
+  int32 probes = 2;
+  int32 successes = 3;
+  int32 avg_delay = 4;        // ms over successful probes, 0 when none
+  int32 min_delay = 5;
+  int32 max_delay = 6;
+  int32 jitter = 7;           // ms
+}
+
+message OutboundHealthSeries {
+  string tag = 1;
+  string tag_display = 2;
+  string type = 3;
+  repeated HealthPoint points = 4;
+  HealthPoint total = 5;      // aggregate over the requested range
+}
+
+message OutboundHealthHistoryResponse {
+  repeated OutboundHealthSeries series = 1;
+  int64 since_unix = 2;
+  int32 bucket_seconds = 3;
+}
+
 message GenerateWarpConfigRequest {
   string license_key = 1;
   string account_id = 2;

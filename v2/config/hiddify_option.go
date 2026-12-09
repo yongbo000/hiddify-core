@@ -111,7 +111,7 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 		},
 		URLTestOptions: URLTestOptions{
 			ConnectionTestUrl: "https://cp.cloudflare.com",
-			URLTestInterval:   DurationInSeconds(600),
+			URLTestInterval:   DurationInSeconds(300),
 			// URLTestIdleTimeout: DurationInSeconds(6000),
 		},
 		RouteOptions: RouteOptions{
