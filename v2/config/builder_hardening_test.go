@@ -440,3 +440,27 @@ func TestBlockAdsRouteRejectPrecedesChinaSplitAndUsesDirectDetourInPureSplit(t *
 		t.Fatal("empty region must not enable china split ruleset")
 	}
 }
+
+func TestSplitTunnelTestURLWiredToMonitoringWithoutEnteringLowest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "https", in: "https://internal.example", want: "https://internal.example"},
+		{name: "http allowed inside tunnel", in: "http://192.168.1.1", want: "http://192.168.1.1"},
+		{name: "trimmed", in: "  https://internal.example/health  ", want: "https://internal.example/health"},
+		{name: "empty", in: "", want: ""},
+		{name: "non-http rejected", in: "ftp://internal.example", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hopt := DefaultHiddifyOptions()
+			hopt.EnableTun = false
+			hopt.SplitTunnelTestUrl = tc.in
+			built := buildTestOptions(t, splitTunnelWireGuardInput, hopt)
+			if got := built.Experimental.Monitoring.SplitTunnelURL; got != tc.want {
+				t.Fatalf("Monitoring.SplitTunnelURL = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

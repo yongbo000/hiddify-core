@@ -351,6 +351,23 @@ func effectiveConnectionTestURLs(hopt *HiddifyOptions) []string {
 	return defaultConnectionTestURLs(hopt.ConnectionTestUrl)
 }
 
+func effectiveSplitTunnelTestURL(hopt *HiddifyOptions) string {
+	raw := strings.TrimSpace(hopt.SplitTunnelTestUrl)
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+		return raw
+	default:
+		return ""
+	}
+}
+
 func setExperimental(options *option.Options, hopt *HiddifyOptions) {
 	testURLs := effectiveConnectionTestURLs(hopt)
 	// UnifiedDelay, CacheFile and Monitoring are enabled unconditionally now
@@ -367,6 +384,7 @@ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
 		},
 		Monitoring: &option.MonitoringOptions{
 			URLs:           testURLs,
+			SplitTunnelURL: effectiveSplitTunnelTestURL(hopt),
 			Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
 			DebounceWindow: badoption.Duration(time.Millisecond * 500),
 			IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
